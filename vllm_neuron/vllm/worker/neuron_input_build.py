@@ -82,7 +82,7 @@ class NeuronModelInput:
     padded_num_reqs: int
     padded_sample_rows: int
     valid_rows: tuple[bool, ...]  # [R], trims padding/non-final prefill
-    cached_seq_len: int
+    cached_seq_len: int | tuple[int, ...]  # a tuple per row for packed prefill
     kv_segment_size: int
 
     # Prefill-only; None for decode.

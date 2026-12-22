@@ -317,8 +317,31 @@ class NeuronScheduler(Scheduler):
                 self.num_batched_tokens_buckets,
             )
 
-        # Prefill batch size limit (currently 1, may expand in future)
-        self.max_prefills_per_batch: int = 1
+        # Prefill batch size limit. Packed prefill (VLLM_NEURON_PACKED_PREFILL_ROWS)
+        # runs up to that many requests in one step, each a row of the smallest
+        # prefill bucket.
+        self.max_prefills_per_batch: int = envs.VLLM_NEURON_PACKED_PREFILL_ROWS
+        if self.max_prefills_per_batch < 1 or (
+            self.max_prefills_per_batch & (self.max_prefills_per_batch - 1)
+        ):
+            raise ValueError(
+                "VLLM_NEURON_PACKED_PREFILL_ROWS must be a power of two, got "
+                f"{self.max_prefills_per_batch}."
+            )
+        if self.max_prefills_per_batch > 1:
+            # The base caps each chunk at long_prefill_token_threshold only when
+            # it sees more than one eligible request, so a lone prefill keeps
+            # the whole token budget.
+            row_tokens = min(self.num_batched_tokens_buckets)
+            threshold = self.scheduler_config.long_prefill_token_threshold
+            if not 0 < threshold <= row_tokens:
+                self.scheduler_config.long_prefill_token_threshold = row_tokens
+            logger.info(
+                "Packed prefill: up to %d requests per prefill step, %d tokens per "
+                "packed request.",
+                self.max_prefills_per_batch,
+                self.scheduler_config.long_prefill_token_threshold,
+            )
 
         # Parse num_seqs_buckets for decode batch size buckets
         if "num_seqs_buckets" in neuron_config:
@@ -366,6 +389,14 @@ class NeuronScheduler(Scheduler):
         self._max_kv_concurrent = (
             max_concurrent if max_concurrent > 0 else self.max_num_seqs
         )
+        if envs.VLLM_NEURON_MAX_KV_CONCURRENT is not None:
+            logger.info(
+                "VLLM_NEURON_MAX_KV_CONCURRENT=%d replaces the worst-case KV admission cap %d.",
+                envs.VLLM_NEURON_MAX_KV_CONCURRENT,
+                self._max_kv_concurrent,
+            )
+            self._max_kv_concurrent = min(envs.VLLM_NEURON_MAX_KV_CONCURRENT, self.max_num_seqs)
+            max_concurrent = self._max_kv_concurrent
 
         # A prefill step hides the running decodes from the base scheduler. When
         # the base scheduler then cannot allocate KV blocks for the prefill, the
@@ -1565,8 +1596,13 @@ class NeuronScheduler(Scheduler):
         if self.has_prefill_in_running:
             return False
 
-        # Check prefill batch capacity (only 1 prefill at a time)
+        # Check prefill batch capacity (max_prefills_per_batch per step)
         if len(self.waiting) >= self.max_prefills_per_batch:
+            return False
+        # A packed prefill step admits several waiters; count the ones already
+        # admitted in this step. (A no-op with one prefill per step: then
+        # self.waiting is empty here.)
+        if len(self.running) + len(self.waiting) >= self.max_num_active_reqs:
             return False
 
         # The KV cache stopped the last prefill. Let the running requests free
@@ -1578,7 +1614,7 @@ class NeuronScheduler(Scheduler):
         # already saturate KV cache capacity at worst-case (max_model_len).
         # This is conservative — it doesn't account for prefix cache sharing
         # — but guarantees no decode-decode preemption.
-        if self._kv_in_use_for_admission() >= self._max_kv_concurrent:
+        if self._kv_in_use_for_admission() + len(self.waiting) >= self._max_kv_concurrent:
             if not self._kv_exhaustion_warned:
                 logger.warning(
                     "Prefill deferred: %d requests already holding KV at the "
@@ -1993,6 +2029,8 @@ class NeuronScheduler(Scheduler):
         if self.kv_cache_manager is not self._tracked_kv_cache_manager:
             # Code replaced the KV cache manager. Track the new one.
             self._track_failed_kv_allocations()
+        if self.max_prefills_per_batch > 1:
+            _allow_same_step_mamba_prefix_hits(self.kv_cache_manager)
         logger.debug(
             "schedule() called in state %s (waiting=%d, kv_holding_waiting=%d, "
             "deferred=%d, running=%d)",
@@ -2622,3 +2660,46 @@ class NeuronAsyncScheduler(NeuronScheduler, AsyncScheduler):
                 request.spec_token_ids = []
             else:
                 request.spec_token_ids = self._spec_token_placeholders
+
+
+
+def _allow_same_step_mamba_prefix_hits(kv_cache_manager) -> None:
+    """Let requests that hit the same cached recurrent state share a prefill step.
+
+    In align mode the base MambaManager defers a request whose last prefix-hit
+    block is in ``cached_blocks_this_step``: a state block written in this step
+    is valid only after the step. But ``cache_blocks`` also records the blocks a
+    new request merely hit (it starts at zero cached blocks), so all requests
+    with one shared prefix (the same last hit block) are serialized, one per
+    step, and packed prefill never packs them. A hit block is not written by
+    the step: the Neuron runner reads the state from the hit page and writes it
+    to other pages (recurrent_state_read/write_page_ids). So drop from the set
+    the hashes of blocks that already had a hash before the call, unless an
+    earlier request of the step put them there (a state generated this step).
+    Partial-tail and copy-on-write blocks stay deferred.
+    """
+    coordinator = getattr(kv_cache_manager, "coordinator", None)
+    for manager in getattr(coordinator, "single_type_managers", ()):
+        if not hasattr(manager, "cached_blocks_this_step") or getattr(
+            manager, "_neuron_shared_hits", False
+        ):
+            continue
+        original = manager.cache_blocks
+
+        def cache_blocks(request, num_tokens, *args, _mgr=manager, _orig=original, **kwargs):
+            hit = {
+                id(block)
+                for block in _mgr.req_to_blocks.get(request.request_id, ())
+                if not block.is_null and block.block_hash is not None
+            }
+            before = set(_mgr.cached_blocks_this_step)
+            _orig(request, num_tokens, *args, **kwargs)
+            added = _mgr.cached_blocks_this_step - before
+            if not added:
+                return
+            for block in _mgr.req_to_blocks.get(request.request_id, ()):
+                if id(block) in hit and block.block_hash in added:
+                    _mgr.cached_blocks_this_step.discard(block.block_hash)
+
+        manager.cache_blocks = cache_blocks
+        manager._neuron_shared_hits = True

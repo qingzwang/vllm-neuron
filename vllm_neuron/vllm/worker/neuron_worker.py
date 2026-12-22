@@ -2437,6 +2437,16 @@ class NeuronWorker(WorkerBase):
                     native_compile_only=native_compile_only,
                 )
             )
+        if buckets:
+            for bucket_size, kv_seg_size, rows in self._packed_prefill_targets():
+                model_input = self.model_runner._build_prefill_synthetic_inputs(
+                    bucket_size, kv_seg_size, device=device, rows=rows
+                )
+                jobs.append(
+                    self._build_trace_job(
+                        model_input, native_compile_only=native_compile_only
+                    )
+                )
         return jobs
 
     def _build_decode_trace_jobs(
@@ -3152,6 +3162,20 @@ class NeuronWorker(WorkerBase):
                         f"Model warmup failed for prefill bucket {bucket_size} "
                         f"with kv_segment_size {kv_seg_size}. Error: {e}"
                     ) from e
+        for bucket_size, kv_seg_size, rows in self._packed_prefill_targets():
+            logger.info(
+                "Warming up for packed prefill: %s rows, bucket_size=%s, "
+                "kv_segment_size=%s",
+                rows,
+                bucket_size,
+                kv_seg_size,
+            )
+            self.model_runner.warmup_prefill(bucket_size, kv_seg_size, rows=rows)
+
+    def _packed_prefill_targets(self) -> list[tuple[int, int, int]]:
+        """Packed prefill graphs of the V2 runner (VLLM_NEURON_PACKED_PREFILL_ROWS)."""
+        targets = getattr(self.model_runner, "packed_prefill_compile_targets", None)
+        return targets() if targets is not None else []
 
     def _decode_compile_targets(self) -> list[tuple[int, int]]:
         """Enumerate (batch_bucket, ctx_bucket) pairs to compile.

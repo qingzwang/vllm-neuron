@@ -49,6 +49,9 @@ if TYPE_CHECKING:
     VLLM_NEURON_SWITCH_CC: bool = False
     VLLM_NEURON_MIN_KV_BUDGET_GIB: float = 1.0
     VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION: float = 0.30
+    VLLM_NEURON_MAX_KV_CONCURRENT: int | None = None
+    VLLM_NEURON_FP8_KV_SEGMENTED: bool = False
+    VLLM_NEURON_PACKED_PREFILL_ROWS: int = 1
     VLLM_NEURON_RESERVED_HEADROOM_GIB: float | None = None
     VLLM_NEURON_WORKER_TERMINATION_TIMEOUT: int = 5
     VLLM_NEURON_NIXL_PROGRESS_THREAD_DELAY_US: int = 0
@@ -371,6 +374,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
         maybe_convert_float(os.getenv("VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION"))
         if os.getenv("VLLM_NEURON_KV_GMU_BUDGET_CAP_FRACTION") is not None
         else 0.30
+    ),
+    # Opt-in admission cap in requests that replaces the worst-case cap (KV
+    # tokens / max_model_len). With shared prefixes a request holds far fewer
+    # blocks than max_model_len; if the pool still runs out, vLLM preempts.
+    "VLLM_NEURON_MAX_KV_CONCURRENT": lambda: (
+        int(os.environ["VLLM_NEURON_MAX_KV_CONCURRENT"])
+        if os.getenv("VLLM_NEURON_MAX_KV_CONCURRENT")
+        else None
+    ),
+    # Opt-in: the model reads a non-packed FP8 K cache in segmented prefill
+    # itself (e.g. a K^T cache layout passed as k_pre_transposed), so explicit
+    # kv_segment_size_buckets are allowed with an FP8 KV cache.
+    "VLLM_NEURON_FP8_KV_SEGMENTED": lambda: os.getenv("VLLM_NEURON_FP8_KV_SEGMENTED", "0") == "1",
+    # Opt-in packed prefill: up to this many requests (a power of two) share
+    # one prefill step. Each request is a row of the smallest prefill bucket;
+    # the scheduler caps a packed request's chunk at that width. 1 = off.
+    "VLLM_NEURON_PACKED_PREFILL_ROWS": lambda: int(
+        os.getenv("VLLM_NEURON_PACKED_PREFILL_ROWS", "1")
     ),
     # An explicit reserve enables headroom sizing for this worker.
     "VLLM_NEURON_RESERVED_HEADROOM_GIB": lambda: (

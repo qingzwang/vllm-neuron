@@ -71,7 +71,9 @@ Set `NEURON_VISIBLE_DEVICES` to the chip's four logical cores (default `0-3`).
   every request with a common prefix. The Neuron runner only reads the hit
   page, so the shared read is safe. Off in the reported results: in the load
   test each request has only ~500 new tokens, so a 1024-token row is half
-  padding, and packing gained only 1-3 % throughput.
+  padding, and packing (`=4`) gained only 1-6 % throughput (+6 % at
+  concurrency 250-300, 606 vs 572 tok/s) with 0-6 % lower average TTFT.
+  GSM8K with packing on: 1286/1319 (97.5 %, vs 1288/1319 off).
 
 ## Results
 

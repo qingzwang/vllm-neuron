@@ -94,6 +94,7 @@ def build_attention_metadata(
     slot_mappings: "Sequence[torch.Tensor] | None" = None,
     swa_kv_pos_offsets: "Sequence[torch.Tensor | None] | None" = None,
     recurrent_metadata: "Sequence[dict[str, torch.Tensor] | None] | None" = None,
+    mixed_decode_rows: int | None = None,
 ) -> dict[str, dict]:
     """Build per-layer metadata for attention and recurrent model execution.
 
@@ -126,6 +127,8 @@ def build_attention_metadata(
             position IDs so the causal mask is computed in the trimmed frame.
         recurrent_metadata: Optional recurrent transition tensors per group.
             Attention groups have ``None`` entries.
+        mixed_decode_rows: Decode tokens of a mixed step (see ``mixed_batch``), whose block tables have one row per
+            decode token and per prefill row. None for every other step.
 
     Returns:
         A mapping from layer name to its group's shared metadata dictionary,
@@ -154,6 +157,8 @@ def build_attention_metadata(
             "decode_token_threshold": decode_token_threshold,
             "kv_group": group_idx,
         }
+        if mixed_decode_rows is not None:
+            per_layer["mixed_decode_rows"] = mixed_decode_rows
         if swa_kv_pos_offsets is not None:
             offset = swa_kv_pos_offsets[group_idx]
             if offset is not None:

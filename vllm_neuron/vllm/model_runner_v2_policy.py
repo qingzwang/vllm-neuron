@@ -839,6 +839,9 @@ def get_neuron_model_runner_v2_policy(
             # serve stays unsupported, and resolve_neuron_model_runner then
             # fails for the hybrid model (see _raise_if_v2_only).
             dense_generate = True
+    if neuron_cfg.get("mixed_prefill_rows") is not None:
+        # Only V2 has mixed batching (see mixed_batch.py and _raise_if_v2_only).
+        dense_generate = True
 
     return NeuronModelRunnerPolicy(dense_generate, tuple(unsupported))
 
@@ -932,6 +935,16 @@ def _raise_if_v2_only(
         ...
         ValueError: Only Neuron Model Runner V2 serves MTP speculative decoding...
     """
+    if _neuron_config_dict(vllm_config).get("mixed_prefill_rows") is not None:
+        reason = (
+            "VLLM_USE_V2_MODEL_RUNNER=0 selects V1"
+            if policy is None
+            else "it does not support " + ", ".join(policy.unsupported_features)
+        )
+        raise ValueError(
+            "Only Neuron Model Runner V2 serves neuron_config.mixed_prefill_rows, "
+            f"but {reason}."
+        )
     speculative_config = getattr(vllm_config, "speculative_config", None)
     method = getattr(speculative_config, "method", None)
     model_config = getattr(vllm_config, "model_config", None)

@@ -53,6 +53,15 @@ from vllm_neuron.vllm.lora.validation import (
     build_lora_model_config,
     validate_lora_config,
 )
+from vllm_neuron.vllm.mixed_batch import (
+    ROW_TOKENS,
+    MixedBatchConfig,
+    MixedLayout,
+    build_mixed_layout,
+    rows_for,
+    scatter_rows,
+    window_blocks,
+)
 from vllm.lora.request import LoRARequest
 
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
@@ -79,6 +88,7 @@ from .neuron_forward_adapter import (
 )
 from .neuron_input_build import (
     NULL_BLOCK_ID,
+    PAD_SLOT_ID,
     NeuronModelInput,
     build_flat_positions,
     build_kernel_block_rows,
@@ -711,6 +721,7 @@ class NeuronModelRunnerV2:
         )
         self._cp_rank_value: int | None = None
         self.neuron_config = self._build_neuron_config()
+        self._mixed_batch = MixedBatchConfig.from_neuron_config(self._raw_neuron_config())
         self._check_decode_context_length_buckets_dp()
         self.num_batched_tokens_buckets = list(
             self.neuron_config.num_batched_tokens_buckets
@@ -1382,6 +1393,12 @@ class NeuronModelRunnerV2:
         model_cls, _ = ModelRegistry.resolve_model_cls(
             model_config.architecture, model_config=model_config
         )
+        if self._mixed_batch is not None and not getattr(
+            model_cls, "supports_mixed_batch", False
+        ):
+            raise ValueError(
+                f"neuron_config.mixed_prefill_rows is set, but {model_cls.__name__} does not support mixed batches."
+            )
 
         from vllm_neuron.model.synthetic import SyntheticNeuronModel
 
@@ -1978,8 +1995,16 @@ class NeuronModelRunnerV2:
                 self.max_num_batched_tokens, self.max_model_len
             )
 
-        if segment_buckets is None and getattr(
-            self.vllm_config.cache_config, "enable_prefix_caching", False
+        # A mixed step reads earlier chunks and cached prefixes from the KV cache
+        # itself, so it needs no segmented prefill.
+        mixed_batch = MixedBatchConfig.from_neuron_config(raw) is not None
+        if mixed_batch:
+            segment_buckets = None
+
+        if (
+            segment_buckets is None
+            and not mixed_batch
+            and getattr(self.vllm_config.cache_config, "enable_prefix_caching", False)
         ):
             raise ValueError(
                 "Automatic Prefix Caching (APC) requires segmented prefill "
@@ -4022,6 +4047,9 @@ class NeuronModelRunnerV2:
             slot_mappings=model_input.slot_mappings,
             swa_kv_pos_offsets=model_input.swa_kv_pos_offsets,
             recurrent_metadata=model_input.recurrent_metadata,
+            mixed_decode_rows=(
+                model_input.mixed_shape[0] if model_input.mixed_shape else None
+            ),
         )
         return metadata
 
@@ -4208,6 +4236,8 @@ class NeuronModelRunnerV2:
             >>> NeuronModelRunnerV2._target_bucket_name(model_input)  # doctest: +SKIP
             'decode_b1_s4'
         """
+        if model_input.mixed_shape:
+            return "mixed_b{}_r{}_c{}".format(*model_input.mixed_shape)
         if model_input.is_prefill:
             bucket_name = f"prefill_s{model_input.padded_num_tokens}"
             if model_input.padded_num_reqs > 1:
@@ -6776,6 +6806,14 @@ class NeuronModelRunnerV2:
         )
         prefill_lens_active = rs.prefill_len[slots].astype(np.int64)
 
+        if self._mixed_batch is not None:
+            model_input = self._assemble_mixed_input(
+                idx_mapping_np, num_computed, query_lens, prefill_lens_active, stage=True
+            )
+            return self._attach_grammar_bitmask(
+                model_input, scheduler_output, active_req_ids
+            )
+
         # Classify each row by its padded query width: one token indicates
         # decode, while a larger width indicates prefill.
         req_id_to_padded_token_count = scheduler_output.num_scheduled_tokens_padded
@@ -6981,6 +7019,17 @@ class NeuronModelRunnerV2:
             ),
         )
 
+        return self._attach_grammar_bitmask(
+            model_input, scheduler_output, active_req_ids
+        )
+
+    def _attach_grammar_bitmask(
+        self,
+        model_input: NeuronModelInput,
+        scheduler_output,
+        active_req_ids: Sequence[str],
+    ) -> NeuronModelInput:
+        """Add the structured-output mask of the step, if the scheduler attached one."""
         # The Neuron scheduler attaches the grammar bitmask only with synchronous
         # scheduling. Split sampling gets it from sample_tokens.
         packed_bitmask = getattr(scheduler_output, "_grammar_bitmask", None)
@@ -7018,6 +7067,115 @@ class NeuronModelRunnerV2:
         return dc_replace(
             model_input, logit_mask=torch.from_numpy(logit_mask).to(self.device)
         )
+
+    def _assemble_mixed_input(
+        self,
+        idx_mapping_np: np.ndarray,
+        num_computed: np.ndarray,
+        query_lens: np.ndarray,
+        prefill_lens: np.ndarray,
+        *,
+        shape: tuple[int, int, int] | None = None,
+        device: torch.device | None = None,
+        stage: bool = False,
+    ) -> NeuronModelInput:
+        """Assemble a step of decode tokens and prefill rows (see ``mixed_batch``).
+
+        Args:
+            idx_mapping_np, num_computed, query_lens, prefill_lens: Per active request, in scheduler order.
+            shape: ``(B, R, context length)`` of the graph. Defaults to the smallest compiled graph that fits.
+            device: Tensor destination. Defaults to the runner device.
+            stage: Use the staged upload of real steps.
+        """
+        is_prefill = num_computed < prefill_lens
+        if shape is None:
+            rows = sum(rows_for(int(n)) for n in query_lens[is_prefill])
+            ctx = self._select_decode_ctx_bucket(int((num_computed + query_lens).max()) - 1)
+            shape = (
+                self._select_bucket(int((~is_prefill).sum()), self.num_seqs_buckets, "decode requests"),
+                self._mixed_batch.row_bucket(rows),
+                ctx or self.max_model_len,
+            )
+        layout = build_mixed_layout(num_computed, query_lens, is_prefill, shape[0], shape[1])
+        model_input = self._assemble_model_input(
+            idx_mapping_np=idx_mapping_np,
+            num_computed=num_computed,
+            query_lens=query_lens,
+            prefill_lens_active=prefill_lens,
+            is_prefill=True,
+            token_bucket=layout.num_tokens,
+            row_bucket=layout.num_rows,
+            kv_segment_size=0,
+            decode_ctx_bucket=shape[2],
+            device=device,
+            stage=stage,
+            mixed=layout,
+        )
+        return dc_replace(model_input, mixed_shape=shape)
+
+    def _mixed_block_rows(
+        self,
+        group: int,
+        layout: MixedLayout,
+        idx_mapping_np: np.ndarray,
+        ctx_bucket: int | None,
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        """Block table in attention-row order and, for a sliding-window group, each row's first position."""
+        slots = idx_mapping_np[layout.row_request]
+        width = self._decode_ctx_num_blocks(group, ctx_bucket)
+        host = torch.device("cpu")
+        if self._swa_num_blocks[group] is None:
+            rows = build_kernel_block_rows(
+                self.request_state, group, slots, len(slots), width=width, output_device=host
+            )
+            return scatter_rows(rows.numpy(), layout, PAD_SLOT_ID), None
+        window, block_size = self._group_sliding_windows[group], self.block_sizes[group]
+        window_width = window_blocks(window, block_size)
+        rows, offsets = build_swa_kernel_block_rows(
+            self.request_state,
+            group,
+            slots,
+            len(slots),
+            num_computed_np=layout.row_position,
+            num_swa_blocks=window_width if width is None else min(width, window_width),
+            block_size=block_size,
+            output_device=host,
+            window_start_np=np.maximum(layout.row_position - window + 1, 0),
+        )
+        return scatter_rows(rows.numpy(), layout, PAD_SLOT_ID), scatter_rows(offsets.numpy(), layout, 0)
+
+    def mixed_compile_targets(self) -> list[tuple[int, int, int]] | None:
+        """``(B, R, context length)`` of every mixed-batch graph, or None without mixed batching."""
+        if self._mixed_batch is None:
+            return None
+        contexts = [*(self.neuron_config.decode_context_length_buckets or ()), self.max_model_len]
+        return [
+            (b, r, c) for c in dict.fromkeys(contexts) for b in self.num_seqs_buckets for r in self._mixed_batch.prefill_rows
+        ]
+
+    def _build_mixed_synthetic_inputs(
+        self, shape: tuple[int, int, int], device: torch.device | None = None
+    ) -> NeuronModelInput:
+        """A full step of one mixed-batch graph: B decode requests at token 1 and one prompt of R rows."""
+        decodes, rows, _ = shape
+        num_requests = min(decodes + bool(rows), self.max_num_reqs)
+        is_prefill = np.zeros(num_requests, dtype=bool)
+        is_prefill[-1] = bool(rows)
+        idx_mapping_np = np.arange(num_requests, dtype=np.int32)
+        num_kv_blocks = self._kv_cache_config.num_blocks if self._kv_cache_config is not None else None
+        with self.request_state.synthetic_block_rows(idx_mapping_np, num_kv_blocks):
+            return self._assemble_mixed_input(
+                idx_mapping_np,
+                np.where(is_prefill, 0, 1).astype(np.int64),
+                np.where(is_prefill, max(rows, 1) * ROW_TOKENS, 1).astype(np.int64),
+                np.where(is_prefill, max(rows, 1) * ROW_TOKENS, 1).astype(np.int64),
+                shape=shape,
+                device=device,
+            )
+
+    def warmup_mixed(self, shape: tuple[int, int, int]) -> None:
+        """Compile and run one mixed-batch graph."""
+        self._warmup(self._build_mixed_synthetic_inputs(shape))
 
     def _select_decode_ctx_bucket(self, max_num_computed: int) -> int | None:
         """Pick the decode context-length bucket for one decode step.
@@ -7089,6 +7247,7 @@ class NeuronModelRunnerV2:
         forced_tokens: Sequence[Sequence[int]] | None = None,
         lora_row_slots: np.ndarray | None = None,
         packed_row_tokens: int = 0,
+        mixed: MixedLayout | None = None,
     ) -> NeuronModelInput:
         """Pad host vectors and assemble a fixed-shape model input.
 
@@ -7193,6 +7352,8 @@ class NeuronModelRunnerV2:
             token_dest = req_indices * packed_row_tokens + (
                 positions_flat - num_computed[req_indices]
             )
+        elif mixed is not None:
+            token_dest = mixed.token_dest
         else:
             token_dest = np.arange(total_scored, dtype=np.int64)
 
@@ -7221,7 +7382,19 @@ class NeuronModelRunnerV2:
             swa_widths = (
                 self._swa_num_blocks_jf[g] if jf_width else self._swa_num_blocks[g]
             )
-            if swa_widths is not None and not is_prefill:
+            if mixed is not None:
+                rows_np, offsets_np = self._mixed_block_rows(
+                    g, mixed, idx_mapping_np, decode_ctx_bucket
+                )
+                rows_host = torch.from_numpy(rows_np)
+                offsets = (
+                    None
+                    if offsets_np is None
+                    else self._upload_operand(
+                        ("swa_kv_pos_offset", g), offsets_np, device, stage
+                    )
+                )
+            elif swa_widths is not None and not is_prefill:
                 window_start = None
                 if spec_width:
                     # A speculative step puts its tokens at the end of the
@@ -7474,7 +7647,7 @@ class NeuronModelRunnerV2:
                 self.max_model_len,
                 token_bucket,
             )
-            if packed_row_tokens:
+            if packed_row_tokens or mixed is not None:
                 flat_idx = linear_idx[:total_scored].copy()
                 linear_idx = np.zeros_like(linear_idx)
                 input_valid_mask_np = np.zeros_like(input_valid_mask_np)
@@ -7493,6 +7666,8 @@ class NeuronModelRunnerV2:
             sampling_positions[:num_active] = (
                 np.arange(num_active, dtype=np.int64) * packed_row_tokens + query_lens - 1
             )
+        elif mixed is not None:
+            sampling_positions[:num_active] = mixed.last_token
         elif is_prefill:
             sampling_positions[0] = max(total_scored - 1, 0)
         elif spec_width:
@@ -7507,7 +7682,7 @@ class NeuronModelRunnerV2:
 
         # A non-final chunked-prefill row advances its count but discards its
         # sampled token; decode padding rows do not produce output.
-        if is_prefill and packed_row_tokens:
+        if is_prefill and (packed_row_tokens or mixed is not None):
             final = num_computed + query_lens >= prefill_lens_active
             valid_rows = tuple(bool(f) for f in final) + (False,) * (
                 num_sample_rows - num_active
@@ -7569,6 +7744,7 @@ class NeuronModelRunnerV2:
         # dropping the prefix. (Decode reads num_computed>0 legitimately -- this guards prefill only.)
         if (
             is_prefill
+            and mixed is None
             and not kv_segment_size
             and num_active
             and int(num_computed.max()) > 0

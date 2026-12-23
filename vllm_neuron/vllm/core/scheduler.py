@@ -35,6 +35,7 @@ from vllm_neuron.utils.bucket_utils import (
     resolve_num_batched_tokens_buckets,
     validate_num_seqs_buckets,
 )
+from vllm_neuron.vllm.mixed_batch import MixedBatchConfig, PrefillRowBudget
 from vllm_neuron.vllm.patches.jf_grammar_patch import (
     apply_jf_grammar_rollback_patch,
 )
@@ -341,6 +342,16 @@ class NeuronScheduler(Scheduler):
                 "packed request.",
                 self.max_prefills_per_batch,
                 self.scheduler_config.long_prefill_token_threshold,
+            )
+
+        # Mixed batching: decode tokens and prefill rows share a step (see mixed_batch.py).
+        self._mixed_batch = MixedBatchConfig.from_neuron_config(neuron_config)
+        self._mixed_row_budget: PrefillRowBudget | None = None
+        if self._mixed_batch is not None and (
+            self.max_prefills_per_batch > 1 or self.num_spec_tokens > 0 or self.connector is not None
+        ):
+            raise ValueError(
+                "neuron_config.mixed_prefill_rows supports neither packed prefill, speculative decoding nor a KV connector."
             )
 
         # Parse num_seqs_buckets for decode batch size buckets
@@ -2026,6 +2037,8 @@ class NeuronScheduler(Scheduler):
         Returns:
             SchedulerOutput with padded token counts for prefill requests.
         """
+        if self._mixed_batch is not None:
+            return self._schedule_mixed(throttle_prefills)
         if self.kv_cache_manager is not self._tracked_kv_cache_manager:
             # Code replaced the KV cache manager. Track the new one.
             self._track_failed_kv_allocations()
@@ -2352,6 +2365,42 @@ class NeuronScheduler(Scheduler):
             )
 
         return scheduler_output
+
+    def _schedule_mixed(self, throttle_prefills: bool = False) -> "SchedulerOutput":
+        """Schedule decodes and prefill chunks in one step, as the base scheduler does natively.
+
+        Neuron adds two limits: prompts are cut to rows (see ``_reserve_prefill_lookahead``), and admission stops at the
+        number of requests that fit in the KV cache at max_model_len, so running requests are not preempted.
+        """
+        self._mixed_row_budget = PrefillRowBudget(self._mixed_batch.max_prefill_rows)
+        max_active = self.max_num_active_reqs
+        self.max_num_active_reqs = min(max_active, max(self._max_kv_concurrent, len(self.running)))
+        try:
+            scheduler_output = self._call_base_schedule(throttle_prefills)
+        finally:
+            self.max_num_active_reqs = max_active
+            self._mixed_row_budget = None
+        self._record_resumed_prefill_ends(scheduler_output)
+        scheduler_output.num_scheduled_tokens_padded = dict(scheduler_output.num_scheduled_tokens)
+        if not self.scheduler_config.async_scheduling:
+            grammar_output = self.get_grammar_bitmask(scheduler_output)
+            if grammar_output is not None and grammar_output.grammar_bitmask is not None:
+                scheduler_output._grammar_bitmask = grammar_output.grammar_bitmask
+                scheduler_output._structured_output_request_ids = grammar_output.structured_output_request_ids
+        self._update_state(scheduler_output)
+        return scheduler_output
+
+    def _reserve_prefill_lookahead(self, request: "Request", num_computed_tokens: int, num_new_tokens: int) -> int:
+        """The base scheduler's last cap on a request's tokens. A mixed step also cuts prefill chunks to rows here."""
+        num_new_tokens = super()._reserve_prefill_lookahead(request, num_computed_tokens, num_new_tokens)
+        if self._mixed_row_budget is None:
+            return num_new_tokens
+        # A waiting request (new or preempted) recomputes all its tokens; a running one ends its prefill at _prefill_end.
+        waiting = request.status != RequestStatus.RUNNING
+        prefill_end = request.num_tokens if waiting else self._prefill_end(request)
+        if num_computed_tokens >= prefill_end:
+            return num_new_tokens
+        return self._mixed_row_budget.take(num_new_tokens, prefill_end - num_computed_tokens)
 
     def _call_base_schedule(self, throttle_prefills: bool = False) -> "SchedulerOutput":
         """Delegate to base vllm Scheduler. Override for async behavior."""

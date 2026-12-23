@@ -113,6 +113,8 @@ class NeuronModelInput:
     jump_forward_tokens: torch.Tensor | None = None
     jump_forward_num_tokens: torch.Tensor | None = None
     jump_forward_widths: tuple[int, ...] = ()
+    # Mixed batching (see mixed_batch.py): the graph's decode tokens B, prefill rows R and context bucket. None: not mixed.
+    mixed_shape: tuple[int, int, int] | None = None
     # Per-group recurrent metadata that is ready for device upload.
     # Attention groups have None entries. Warmup and runtime use the same ABI.
     recurrent_metadata: tuple[dict[str, torch.Tensor] | None, ...] | None = None

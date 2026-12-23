@@ -2513,6 +2513,13 @@ class NeuronPlatform(Platform):
         quant_cfg = getattr(model_config.hf_config, "quantization_config", None)
         if not quant_cfg or quant_cfg.get("quant_method") != "compressed-tensors":
             return
+        # A model class with loads_quantized_weights reads the quantized
+        # checkpoint itself and defines how it runs on the device.
+        from vllm_neuron.model.registry import get_models
+
+        model_cls = dict(get_models()).get(model_config.architecture)
+        if getattr(model_cls, "loads_quantized_weights", False):
+            return
         for group_name, group in quant_cfg.get("config_groups", {}).items():
             if group.get("weights"):
                 raise ValueError(

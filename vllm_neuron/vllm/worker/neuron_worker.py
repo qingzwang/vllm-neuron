@@ -2427,6 +2427,18 @@ class NeuronWorker(WorkerBase):
         )
 
         jobs: list[tuple] = []
+        mixed = self._mixed_targets()
+        if mixed is not None:
+            for shape in sorted(mixed, reverse=True):
+                model_input = self.model_runner._build_mixed_synthetic_inputs(
+                    shape, device=device
+                )
+                jobs.append(
+                    self._build_trace_job(
+                        model_input, native_compile_only=native_compile_only
+                    )
+                )
+            return jobs
         for bucket_size, kv_seg_size in sorted(buckets, reverse=True):
             model_input = self.model_runner._build_prefill_synthetic_inputs(
                 bucket_size, kv_seg_size, device=device
@@ -3119,6 +3131,17 @@ class NeuronWorker(WorkerBase):
 
     def _warmup_prefill(self) -> None:
         """Run prefill warmup for all bucket and KV segment size combinations."""
+        mixed = self._mixed_targets()
+        if mixed is not None:
+            for i, shape in enumerate(mixed, 1):
+                logger.info(
+                    "[%d/%d] Warming up mixed batch: %d decode tokens, %d prefill rows, context %d",
+                    i,
+                    len(mixed),
+                    *shape,
+                )
+                self.model_runner.warmup_mixed(shape)
+            return
         num_batched_tokens_buckets, effective_kv_buckets = self._prefill_buckets()
 
         logger.info(
@@ -3172,6 +3195,11 @@ class NeuronWorker(WorkerBase):
             )
             self.model_runner.warmup_prefill(bucket_size, kv_seg_size, rows=rows)
 
+    def _mixed_targets(self) -> list[tuple[int, int, int]] | None:
+        """Mixed-batch graphs of the V2 runner; they replace the prefill and decode graphs. None when not enabled."""
+        targets = getattr(self.model_runner, "mixed_compile_targets", None)
+        return targets() if targets is not None else None
+
     def _packed_prefill_targets(self) -> list[tuple[int, int, int]]:
         """Packed prefill graphs of the V2 runner (VLLM_NEURON_PACKED_PREFILL_ROWS)."""
         targets = getattr(self.model_runner, "packed_prefill_compile_targets", None)
@@ -3191,7 +3219,7 @@ class NeuronWorker(WorkerBase):
             ``num_seqs_buckets`` is None.
         """
         num_seqs_buckets = self.model_runner.neuron_config.num_seqs_buckets
-        if not num_seqs_buckets:
+        if not num_seqs_buckets or self._mixed_targets() is not None:
             return []
 
         decode_ctx_buckets = (

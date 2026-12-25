@@ -1,0 +1,273 @@
+diff --git a/src/nkilib_src/nkilib/experimental/kimi_k3/situ_moe_kernel/core/moe/moe_tkg/mlp_tkg_gate_up_projection.py b/src/nkilib_src/nkilib/experimental/kimi_k3/situ_moe_kernel/core/moe/moe_tkg/mlp_tkg_gate_up_projection.py
+index 52ed73a..44e1ebd 100644
+--- a/src/nkilib_src/nkilib/experimental/kimi_k3/situ_moe_kernel/core/moe/moe_tkg/mlp_tkg_gate_up_projection.py
++++ b/src/nkilib_src/nkilib/experimental/kimi_k3/situ_moe_kernel/core/moe/moe_tkg/mlp_tkg_gate_up_projection.py
+@@ -44,6 +44,45 @@ from .projection_utils import (
+ _DGE_MODE_UNKNOWN = 0  # Compiler decides best DMA mode internally
+ _DGE_MODE_NONE = 3  # Use STATIC DMA mode
+ 
++# Weight prefetch: the MoE layer issues the first N gate/up weight chunks of its first local expert
++# before the EP dispatch collectives (prefetch_gate_up_tiles),
++# then arms them here; the next gate/up projection (that expert's) takes them instead of loading its own. The loads
++# sit in program order ahead of the dispatch waits, so the in-order DMA issue no longer holds them behind the
++# collectives.
++_PREFETCH = {"armed": None, "count": 0}
++
++# W8A8 activations: the caller installs its quantizer here (quantize_tokens(hidden, T, K, t_major) -> (xq, s) and a
++# REQUIRED id set of hiddens that may only be read through it); None keeps the bf16 x FP8 projection.
++_w8a8 = None
++
++
++def prefetch_gate_up_tiles(expert_gate_up, H0, H_per_shard, h_shard_offset, HTile, n_chunks, use_dge=False):
++    """{(kind, hidden tile): SBUF tile [H0, HTile/H0, I]} for one expert's gate_up weights [H, 2, I] (HBM), the first
++    n_chunks of (gate 0.., up 0..), with their DMAs issued now. The views are gate_up_projection's own: rows
++    h_shard_offset .. + H_per_shard of the expert's projection, reshaped (H0, H1_shard), hidden tile ht = H1 columns
++    ht * HTile/H0 .. + HTile/H0."""
++    from ...utils.common_types import GateUpDim  # noqa: PLC0415
++
++    H1_shard = H_per_shard // H0
++    h1 = HTile // H0
++    n_ht = div_ceil(H_per_shard, HTile)
++    order = [(k, ht) for k in ("gate", "up") for ht in range(n_ht)][:n_chunks]
++    out = {}
++    for kind, ht in order:
++        w = expert_gate_up.select(dim=1, index=(GateUpDim.GATE if kind == "gate" else GateUpDim.UP).value)
++        w = (w.slice(dim=0, start=h_shard_offset, end=h_shard_offset + H_per_shard)
++             .reshape_dim(dim=0, shape=(H0, H1_shard)).slice(dim=1, start=ht * h1, end=min((ht + 1) * h1, H1_shard)))
++        t = nl.ndarray(tuple(w.shape), dtype=w.dtype, buffer=nl.sbuf, name=f"pf{_PREFETCH['count']}_{kind}{ht}")
++        nisa.dma_copy(dst=t, src=w, dge_mode=nisa.dge_mode.hwdge if use_dge else _DGE_MODE_NONE)
++        out[(kind, ht)] = t
++    _PREFETCH["count"] += 1
++    return out
++
++
++def arm_prefetch(tiles) -> None:
++    """The next gate/up projection takes these prefetched tiles (prefetch_gate_up_tiles)."""
++    _PREFETCH["armed"] = tiles
++
+ 
+ def gate_up_projection(
+     hidden: nl.NkiTensor,
+@@ -59,10 +98,16 @@ def gate_up_projection(
+     params: MLPParameters,
+     op_name: str,
+     sbm: SbufManager,
++    act_q=None,
++    prefetched=None,
+ ):
+     """
+     Performs a single Gate or Up projection shard on the H.
+ 
++    act_q (W8A8): (xq [H0, H1_shard, T] float8_e4m3, s [T, 1]) from w8a8_quant.quantize_tokens:
++    the matmuls run FP8 x FP8 in double_row mode (two H1 tiles a matmul) and the PSUM drain multiplies each row
++    (token) by s.
++
+     All inputs are pre-sharded NkiTensor instances — callers handle LNC/shard slicing.
+ 
+     Computes: Hidden[H, T] @ Weight[H, I] + Optional(Bias[1, I]) → [T, I]
+@@ -179,15 +224,39 @@ def gate_up_projection(
+             dim=1, start=h_offset, end=h_offset + h1_tiles
+         )
+         # Slice weight tile
+-        weight_sb_tile_slice = weight_tiles[weight_idx].slice(dim=1, start=0, end=h1_tiles).slice(dim=2, start=0, end=I)
+-
+-        nisa.dma_copy(
+-            dst=weight_sb_tile_slice,
+-            src=weight_view,
+-            dge_mode=_DGE_MODE_NONE,
+-        )
++        pf_key = ("up" if is_up_proj else "gate", hidden_tiles.index)
++        if prefetched is not None and pf_key in prefetched:
++            # this chunk was prefetched ahead of the dispatch collectives (prefetch_gate_up_tiles)
++            pf = prefetched[pf_key]
++            kernel_assert(tuple(pf.shape) == (H0, h1_tiles, I), f"{op_name}: prefetched {pf_key} {tuple(pf.shape)}")
++            weight_sb_tile_slice = pf
++        else:
++            weight_sb_tile_slice = (
++                weight_tiles[weight_idx].slice(dim=1, start=0, end=h1_tiles).slice(dim=2, start=0, end=I)
++            )
++            nisa.dma_copy(
++                dst=weight_sb_tile_slice,
++                src=weight_view,
++                dge_mode=_DGE_MODE_NONE,
++            )
+ 
+         # Matmul
++        if act_q is not None:
++            # W8A8: FP8 x FP8, double_row = H1 tiles 2c, 2c + 1 in one matmul (no column tiling)
++            xq = act_q[0]
++            kernel_assert(h1_tiles % 2 == 0, f"{op_name}: double_row needs an even H1 tile count, got {h1_tiles}")
++            for i_tile in TiledRange(I, dims._psum_fmax):
++                for c in range(h1_tiles // 2):
++                    nisa.nc_matmul(
++                        dst=result_psums[i_tile.index][nl.ds(0, T), 0 : i_tile.size],
++                        stationary=xq.slice(dim=1, start=h_offset + 2 * c, end=h_offset + 2 * c + 2),
++                        moving=weight_sb_tile_slice.slice(dim=1, start=2 * c, end=2 * c + 2).slice(
++                            dim=2, start=i_tile.start_offset, end=i_tile.end_offset
++                        ),
++                        perf_mode=nisa.matmul_perf_mode.double_row,
++                    )
++            used_columns = max(used_columns, 1)
++            continue
+         for i_tile in TiledRange(I, dims._psum_fmax):
+             for column_tile in TiledRange(h1_tiles, dims.column_tiling_factor):
+                 for column_idx in range(column_tile.size):
+@@ -216,6 +285,7 @@ def gate_up_projection(
+             dst=sliced_output,
+             data=result_psums[i_tile.index][0:T, 0 : i_tile.size],
+             op=nl.copy,
++            scale=act_q[1] if act_q is not None else 1.0,
+         )
+ 
+         # Accumulate PSUMs to SBUF
+@@ -359,6 +429,11 @@ def run_gate_up_projection_non_lhs_rhs_swap(
+         )
+         weight_tiles.append(weight_tile)
+ 
++    prefetched = _PREFETCH["armed"]
++    _PREFETCH["armed"] = None
++    if prefetched is not None and tiles.I_shard_size < dims.I:
++        prefetched = None  # prefetched tiles hold the whole I: only a single-I-tile projection can take them
++
+     # ---------------- Pre-shard weights on H dimension ----------------
+     h_offset = dims.H1_offset * dims.H0
+     up_w_h_sharded = up_w.slice(dim=0, start=h_offset, end=h_offset + dims.H_per_shard)
+@@ -369,6 +444,13 @@ def run_gate_up_projection_non_lhs_rhs_swap(
+ 
+     # ---------------- Gate/Up Projection (column tiling) ----------------
+     hidden_view = hidden
++    act_q = None
++    # double_row cannot be combined with column tiling: small row buckets (T <= 64, tiled) stay W8A16
++    if _w8a8 is not None and is_row_quant and "float8" in str(up_w.dtype) and dims.column_tiling_factor == 1:
++        h1_dim = dims.hidden_layout.get_h1_dim()
++        act_q = _w8a8.quantize_tokens(hidden, dims.T, hidden.shape[h1_dim], t_major=(h1_dim == 2))
++    kernel_assert(act_q is not None or _w8a8 is None or id(hidden) not in _w8a8.REQUIRED,
++                  "FP8 dispatch: a gate/up projection off the W8A8 path read the stand-in hidden")
+     for i_tile in TiledRange(dims.I, tiles.I_shard_size):
+         I_start = i_tile.start_offset
+         I_end = i_tile.end_offset
+@@ -395,6 +477,8 @@ def run_gate_up_projection_non_lhs_rhs_swap(
+                 params=params,
+                 op_name=f"gate_i{i_tile.index}",
+                 sbm=sbm,
++                act_q=act_q,
++                prefetched=prefetched,
+             )
+ 
+         gate_up_projection(
+@@ -411,11 +495,16 @@ def run_gate_up_projection_non_lhs_rhs_swap(
+             params=params,
+             op_name=f"up_i{i_tile.index}",
+             sbm=sbm,
++            act_q=act_q,
++            prefetched=prefetched,
+         )
+ 
+     return tiles, gate_sb_view, up_sb_view, gate_up_recv, use_fused_gate_up_sendrecv, gate_up_sb_fp32
+ 
+ 
++_SR_COUNT = [0]  # expert pipeline: alternation of the early LNC exchange's sendrecv pipes (24 / 25)
++
++
+ def _post_process_gate_up(
+     output: nl.NkiTensor,
+     params: MLPParameters,
+@@ -427,9 +516,17 @@ def _post_process_gate_up(
+     use_fused_gate_up_sendrecv: bool,
+     gate_up_sb_fp32,
+     tiles: MLPTKGConstantsGateUpTileCounts,
++    stage: str = "all",
++    sr_pipe: int = 0,
+ ):
+-    """Post-processing: sendrecv, activation, multiply, transpose."""
++    """Post-processing: sendrecv, activation, multiply, transpose.
++
++    stage (expert pipeline): "send" issues only the LNC sendrecvs (right after the projection, so
++    the exchange overlaps the next expert's matmuls), "rest" everything after them, "all" both (unchanged)."""
++    send = stage in ("all", "send")
++    rest = stage in ("all", "rest")
+     if params.skip_gate_proj:
++        kernel_assert(stage == "all", "expert pipeline: skip_gate_proj is not staged")
+         if dims.num_shards > 1:
+             nisa.sendrecv(
+                 src=up_sb_view,
+@@ -451,15 +548,18 @@ def _post_process_gate_up(
+     else:
+         if dims.num_shards > 1:
+             if use_fused_gate_up_sendrecv:
+-                nisa.sendrecv(
+-                    src=gate_up_sb_fp32,
+-                    dst=gate_up_recv,
+-                    send_to_rank=(1 - dims.shard_id),
+-                    recv_from_rank=(1 - dims.shard_id),
+-                    pipe_id=0,
+-                )
+-                nisa.tensor_tensor(dst=gate_up_sb_fp32, data1=gate_up_sb_fp32, data2=gate_up_recv, op=nl.add)
++                if send:
++                    nisa.sendrecv(
++                        src=gate_up_sb_fp32,
++                        dst=gate_up_recv,
++                        send_to_rank=(1 - dims.shard_id),
++                        recv_from_rank=(1 - dims.shard_id),
++                        pipe_id=sr_pipe,
++                    )
++                if rest:
++                    nisa.tensor_tensor(dst=gate_up_sb_fp32, data1=gate_up_sb_fp32, data2=gate_up_recv, op=nl.add)
+             else:
++                kernel_assert(stage == "all", "expert pipeline: the unfused gate/up sendrecv is not staged")
+                 nisa.sendrecv(
+                     src=gate_sb_view,
+                     dst=gate_up_recv,
+@@ -478,6 +578,9 @@ def _post_process_gate_up(
+                 )
+                 nisa.tensor_tensor(dst=up_sb_view, data1=up_sb_view, data2=gate_up_recv, op=nl.add)
+ 
++        if not rest:
++            return tiles
++
+         _clamp_lower_upper_limit(gate_sb_view, params.gate_clamp_lower_limit, params.gate_clamp_upper_limit)
+ 
+         nisa.activation(
+@@ -529,10 +632,15 @@ def process_gate_up_projection(
+     share_memory_scope: bool = False,
+     use_dge: bool = False,
+     prealloc_gate_up_buffers=None,
++    defer_post: bool = False,
+ ):
+     """
+     Performs the Gate/Up projection for MLP (T = BxS).
+ 
++    defer_post (expert pipeline): column-tiling path only - run the projection and issue the LNC
++    sendrecv, then return (tiles, finish) where finish() runs the rest of the post-processing (add, activation,
++    multiply, transpose); the caller emits the next expert's projection in between.
++
+     Dispatches to column tiling or LHS/RHS swap path based on
+     `params.use_tkg_gate_up_proj_column_tiling`, then runs shared post-processing.
+     """
+@@ -562,6 +670,26 @@ def process_gate_up_projection(
+         use_fused_gate_up_sendrecv = False
+         gate_up_sb_fp32 = None
+ 
++    kw = dict(
++        output=output,
++        params=params,
++        dims=dims,
++        sbm=sbm,
++        gate_sb_view=gate_sb_view,
++        up_sb_view=up_sb_view,
++        gate_up_recv=gate_up_recv,
++        use_fused_gate_up_sendrecv=use_fused_gate_up_sendrecv,
++        gate_up_sb_fp32=gate_up_sb_fp32,
++        tiles=tiles,
++    )
++    if defer_post:
++        kernel_assert(params.use_tkg_gate_up_proj_column_tiling, "defer_post needs the column-tiling path")
++        # the early LNC exchange runs on its own sendrecv pipes, alternating by expert (24 / 25): pipe 0 is the
++        # affinity relay's, and sharing it raced under perturbed timing
++        _SR_COUNT[0] += 1
++        kw["sr_pipe"] = 24 + _SR_COUNT[0] % 2
++        _post_process_gate_up(stage="send", **kw)
++        return tiles, lambda: _post_process_gate_up(stage="rest", **kw)
+     return _post_process_gate_up(
+         output=output,
+         params=params,

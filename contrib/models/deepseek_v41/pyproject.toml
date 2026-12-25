@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77.0.3,<80.0.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "deepseek-v41-neuron"
+version = "0.1.0"
+description = "DeepSeek-V4.1-Flash on one trn2.48xlarge for vLLM Neuron (contrib model)"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = []  # runs inside a vllm-neuron environment
+
+[tool.setuptools]
+package-dir = {"deepseek_v41_neuron" = "src"}
+packages = [
+    "deepseek_v41_neuron",
+    "deepseek_v41_neuron.gk",
+    "deepseek_v41_neuron.cp",
+    "deepseek_v41_neuron.cp.kernels",
+    "deepseek_v41_neuron.pf",
+    "deepseek_v41_neuron.pf.kernels",
+]

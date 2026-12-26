@@ -18,6 +18,7 @@ git -C nki-library apply "$PWD/contrib/models/deepseek_v41/third_party/nkilib.pa
 export PYTHONPATH=$PWD/nki-library/src/nkilib_src
 
 pip install -e contrib/models/deepseek_v41
+pip install "fastokens>=0.2.0"
 ```
 
 ```bash
@@ -25,6 +26,7 @@ MODEL=/path/to/DeepSeek-V4.1-Flash   # the whole repository, with its inference/
 
 export NEURON_LOGICAL_NC_CONFIG=2
 export VLLM_ENGINE_READY_TIMEOUT_S=3600   # the first start compiles for longer than vLLM waits by default
+export VLLM_USE_FASTOKENS=1               # a faster tokenizer with the same tokens; matters for long conversations
 
 vllm serve $MODEL --served-model-name deepseek-ai/DeepSeek-V4.1-Flash \
   --worker-cls deepseek_v41_neuron.worker.DeepseekV41Worker \
@@ -34,14 +36,14 @@ vllm serve $MODEL --served-model-name deepseek-ai/DeepSeek-V4.1-Flash \
   --hf-overrides '{"quantization_config": null}' \
   --reasoning-parser deepseek_v41 --tool-call-parser deepseek_v41 --enable-auto-tool-choice \
   --kv-offloading-size 545 \
-  --additional-config '{"pool_tokens": 3145728, "prefill_chunk_tokens": 8192}'
+  --additional-config '{"pool_tokens": 9437184, "prefill_chunk_tokens": 8192}'
 ```
 
 The first start takes about 25 minutes, most of it compiling; later ones load the programs from the cache and take about 7.
 
 | `--additional-config` | Meaning |
 |---|---|
-| `pool_tokens` | Prompt tokens whose KV the devices hold, for running prompts and the prefix cache. Default 3M. |
+| `pool_tokens` | Prompt tokens whose KV the devices hold, for running prompts and the prefix cache; 1M take 0.35 GiB a core. Default 9M. |
 | `prefill_chunk_tokens` | Prompt tokens that a step may prefill, a multiple of 512 up to 16384. Default 8192. A larger chunk finishes long prompts sooner and delays the running requests more. |
 | `synthetic_acceptance_length` | Benchmarks only: accept drafts so that a step yields this many tokens on average, whatever they are. The text is then meaningless. |
 
@@ -77,23 +79,23 @@ Measured on one trn2.48xlarge with the command above.
 
 | GSM8K (1,319) | MMLU-Pro (1,000 questions) |
 |---|---|
-| 96.97 | 84.6 |
+| 96.74 | 85.0 |
 
 **AgentX** (multi-turn agent traces with contexts up to 1M tokens, one hour a point, a fresh server each, host KV on). These
-points use `synthetic_acceptance_length` 3.51, so speeds depend on that assumption and not on the drafter's real acceptance.
+points add `"synthetic_acceptance_length": 3.51` to `--additional-config`, so speeds depend on that assumption and not on the
+drafter's real acceptance.
 
 | Concurrency | User speed P90 / P50, tok/s | Output, tok/s | Input + output a chip, tok/s | TTFT mean / P50 / P90, s | Requests ok / failed |
 |---|---|---|---|---|---|
-| 1 | 105.57 / 115.39 | 86.1 | 656 | 0.94 / 0.87 / 1.36 | 190 / 0 |
-| 4 | 98.27 / 111.85 | 153.2 | 1,302 | 0.87 / 0.58 / 1.84 | 449 / 0 |
-| 8 | 79.35 / 100.97 | 301.4 | 2,336 | 0.81 / 0.61 / 1.48 | 1,030 / 0 |
-| 16 | 57.93 / 82.30 | 528.0 | 4,471 | 1.05 / 0.69 / 1.93 | 2,044 / 0 |
-| 24 | 48.58 / 68.99 | 749.6 | 6,658 | 2.31 / 1.18 / 5.89 | 2,763 / 0 |
-| 32 | 38.38 / 58.38 | 734.5 | 6,713 | 11.79 / 10.94 / 25.69 | 2,784 / 2 |
+| 4 | 93.50 / 111.76 | 155.6 | 1,335 | 0.50 / 0.39 / 0.78 | 455 / 0 |
+| 8 | 77.52 / 101.31 | 303.2 | 2,372 | 0.51 / 0.38 / 0.78 | 1,035 / 0 |
+| 16 | 57.38 / 82.05 | 533.2 | 4,525 | 0.64 / 0.41 / 1.00 | 2,059 / 0 |
+| 24 | 51.76 / 71.99 | 778.6 | 6,929 | 1.59 / 0.62 / 4.38 | 2,859 / 1 |
+| 32 | 49.82 / 66.05 | 876.0 | 8,212 | 5.15 / 2.02 / 15.49 | 3,248 / 0 |
 
 P90 user speed is the speed that 90 % of the requests reach or exceed. Input tokens include those served from the prefix
-cache. At 32 the KV pool on the devices is full and requests queue; about 24 is the useful limit. The two failures at 32 were
-connections reset while the client was sending the request.
+cache. At 32 more requests arrive than the 16 decode slots take, so some wait and the TTFT rises. The failure at 24 was a
+connection reset while the client was sending the request.
 
 ## Tests
 

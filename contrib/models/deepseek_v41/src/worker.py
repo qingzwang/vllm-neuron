@@ -111,7 +111,7 @@ class DeepseekV41Worker(NeuronWorker):
     def determine_available_memory(self) -> int:
         """The pool's size is a setting: what fits beside the weights was measured (README)."""
         config = self.vllm_config.additional_config or {}
-        tokens = int(config.get("pool_tokens", 3 << 20))
+        tokens = int(config.get("pool_tokens", 9 << 20))
         return (tokens // PAGE + 1) * self.get_kv_cache_spec()["prompt_pool"].page_size_bytes
 
     def initialize_from_config(self, kv_cache_config) -> None:

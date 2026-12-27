@@ -36,10 +36,6 @@ def _pages(table: torch.Tensor, first: int, last: int) -> torch.Tensor:
     return out
 
 
-def _page_rows(pages: torch.Tensor, rows: int) -> torch.Tensor:
-    return (pages[:, None] * rows + torch.arange(rows)[None]).reshape(-1)
-
-
 def _rotations(positions, rope) -> dict:
     out = {}
     for family in ("base", "comp"):
@@ -82,14 +78,13 @@ def encoder(rank: int, ids: np.ndarray, start: int, rows: int, end: int, rope, t
     st["key_tiles"] = slots(cp_pos[:: L.BLOCK], 0, L.BLOCK) // L.BLOCK
     first = max(0, start - L.WIN) // L.GRANULE
     count = rows // L.GRANULE + 1  # the same for start == 0: one program
-    st["window_read"] = _page_rows(_pages(table, first, first + count), L.WIN_SUB)
+    st["window_pages"] = _pages(table, first, first + count)
     st["one_piece"] = torch.ones(1, dtype=torch.int32)
     keys = pos[:, None] - (L.WIN - 1) + torch.arange(L.WIN)[None]
     row = L.context_row((keys - first * L.GRANULE).clamp(min=0), count, 1, L.WIN_SUB)
     st["window_rows"] = torch.where(keys >= 0, row, -1).to(torch.int32)
 
     # compressed context
-    st["groups_read"] = _page_rows(table, L.CMP2_SUB)
     st["pages"] = table
     st["live_pieces"] = torch.tensor([-(-(start + rows) // (ctx_pages * L.GRANULE // pieces))], dtype=torch.int32)
     st.update(_tokens(lay, ids, start, rows, end))
@@ -147,7 +142,7 @@ def tail(rank: int, end: int, rope, table, *, start: int, ctx_pages: int, pieces
     offset = pos - start  # the encoder's row of each position among its CP index's
     st["encoder_rows"] = offset // (L.CP * L.BLOCK) * L.BLOCK + offset % L.BLOCK
     pages = _pages(table, 0, ctx_pages)
-    st["context_read"], st["pages"] = _page_rows(pages, L.WIN_SUB), pages
+    st["pages"] = pages
     st["context_end"] = torch.tensor([end], dtype=torch.int32)
     st["live_pieces"] = torch.tensor([-(-end // (ctx_pages * L.GRANULE // pieces))], dtype=torch.int32)
     last = torch.arange(end - L.WIN, end) if end >= L.WIN else torch.arange(L.WIN) % end

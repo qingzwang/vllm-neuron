@@ -44,14 +44,18 @@ def _columns(w: torch.Tensor) -> tuple:
     return torch.from_numpy(codes), torch.from_numpy(scales)
 
 
+def _halves(codes: torch.Tensor, scales: torch.Tensor) -> tuple:
+    """Codes [K, N] and scales [1, N] in the layout of the decode's attention weights, a half of the columns a program:
+    [2, 128, K / 128, N / 2] and [2, N / 2]. Zeros after K if it is no multiple of 128."""
+    K, N = codes.shape
+    codes = torch.cat([codes, codes.new_zeros(-K % 128, N)])
+    return codes.reshape(-1, 128, 2, N // 2).permute(2, 1, 0, 3).contiguous(), scales.reshape(2, N // 2)
+
+
 def fp8(W: dict) -> dict:
     """The large bf16 weights of a layer as FP8 columns: ``name`` -> ``name_q``, ``name_s``."""
     out = dict(W)
-    for name in ("sh_w1", "sh_w3", "sh_w2", "wq_a", "wkv"):
-        out[f"{name}_q"], out[f"{name}_s"] = _columns(out.pop(name))
-    if "eg_wkv" in out:
-        codes, scales = _columns(out.pop("eg_wkv"))
-        K, N = codes.shape  # as the decode's attention weights: [2, 128, K / 128, N / 2]
-        out["eg_wkv_q"] = codes.reshape(K // 128, 128, 2, N // 2).permute(2, 1, 0, 3).contiguous()
-        out["eg_wkv_s"] = scales.reshape(2, N // 2)
+    for name in ("sh_w1", "sh_w3", "sh_w2", "wq_a", "wkv", "eg_wkv"):
+        if name in out:
+            out[f"{name}_q"], out[f"{name}_s"] = _halves(*_columns(out.pop(name)))
     return out

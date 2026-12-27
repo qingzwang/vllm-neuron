@@ -11,15 +11,17 @@ The final merges (top-512 of the NS x 512 segment winners, top-2048 of the block
 
 Program p takes the key segments s = p, p + 2, ...; its block maxima go to a private scratch in its own segment
 order (block segment = BSEG blocks of its segments; the global block id is recovered outside).
-Outputs (snake order inside each 512 / 2048 group, see tail_index_fn):
-  kv [128, NS 512] bf16, ki [128, NS 512] i32 (top-k snake index inside the segment),
-  bv [128, 2 NBS 2048] bf16, bi [128, 2 NBS 2048] i32 (program p at columns [p NBS 2048, ...)).
+Outputs, the tiles of the top-k calls (row r on partitions 16 r ... 16 r + 15):
+  kv [128 ngroups, NS 32] bf16, ki i32 (top-k snake index inside the segment),
+  bv [128 ngroups, 2 NBS 128] bf16, bi i32 (program p at columns [p NBS 128, ...)).
 """
 import nki.isa as nisa
 import nki.language as nl
 
-
-from deepseek_v41_neuron.pf.kernels.indexer import KEY_TILE_SIZE, P_MAX
+P_MAX = 128
+NUM_HEADS = 32
+HEAD_DIM = 128
+KEY_TILE_SIZE = 4096
 
 F32, I32, BF16, U32 = nl.float32, nl.int32, nl.bfloat16, nl.uint32
 TOPK = 512
@@ -58,19 +60,3 @@ def _snake_topk(src_hbm, row_stride, col0, n, k, grp, vals, idx, tag, scalar_off
                                          offset=grp * 8 * row_stride + col0, **kw),
                   dge_mode=nisa.dge_mode.hwdge, name=f"{tag}_snake")
     nisa.topk(val_dst=vals, idx_dst=idx, src=sn, n=n)
-
-
-def _store_winners(vals, idx, k, out_v, out_i, row_stride, col0, grp, tag, scalar_offset=None):
-    """The k winners of each of the 8 rows (snake: partition 16 g + c, columns [0, k / 16)) -> out rows 8 grp + g,
-    columns col0 + c k / 16 + m."""
-    m = k // 16
-    ii = nl.ndarray((P_MAX, m), dtype=I32, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=ii, src=idx[0:P_MAX, 0:m], engine=nisa.vector_engine)
-    kw = dict(scalar_offset=scalar_offset, indirect_dim=1) if scalar_offset is not None else {}
-    for g in range(8):
-        r = grp * 8 + g
-        for dst, src, nm in ((out_v, vals, "v"), (out_i, ii, "i")):
-            nisa.dma_copy(dst=dst.ap(pattern=[[m, 16], [1, m]], offset=r * row_stride + col0, **kw),
-                          src=src[16 * g:16 * g + 16, 0:m], dge_mode=nisa.dge_mode.hwdge, name=f"{tag}_{nm}{g}")
-
-

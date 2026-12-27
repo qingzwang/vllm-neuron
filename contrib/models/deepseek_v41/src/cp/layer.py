@@ -68,7 +68,7 @@ def ffn(k, comm, W, cfg, h, mix, st):
     x, mix, post, comb = front(k, W, "ffn", h, mix)
     weights, experts = k.route(x, W["gate_w"], W["gate_b"], cfg["route_scale"])
     weights = weights * st["real"][:, None]
-    x_all = comm.world_gather(k.act_quant(x))
+    x_all = comm.world_gather(k.pack(x))
     weights = comm.world_gather(weights)
     experts = comm.world_gather(experts.to(torch.int32))
     # An edge from the last gather to the experts' block lists (the added value is always 0): without it the lists were
@@ -80,7 +80,6 @@ def ffn(k, comm, W, cfg, h, mix, st):
         y = k.experts_of_rows(x_all, affinity, st["last_rows"], W["moe_gu"], W["moe_dn"])
     else:
         y = k.experts(x_all, weights + zero, experts, st["expert0"], W["moe_gu"], W["moe_dn"])
-    cp_rows = st["cp_row0"] + torch.arange(4 * x.shape[0], device=x.device)
-    shared = k.shared_mlp(x_all.index_select(0, cp_rows), W, cfg["swiglu_limit"])
+    shared = k.shared_mlp(x_all, st["cp_row0"], 4 * x.shape[0], W, cfg["swiglu_limit"])
     out = comm.world_scatter(y.float()) + comm.tp_scatter(shared.float())
     return k.hc_post(out.to(torch.bfloat16), h, post, comb), mix

@@ -4,9 +4,8 @@ intermediates a rank. The tokens of an expert come in blocks of ``B`` (block_lis
 chunk. Each program takes half of the rank's intermediates through gate/up, the programs exchange the gated products,
 and each adds its half of the outputs to its half of the result's columns.
 
-The model's own FP8 quantization is applied to the experts' inputs and to the gated products. The inputs arrive
-quantized: values of E4M3 times a power of two a block. A power-of-two scale a row therefore keeps them exact, down to
-E4M3's subnormals."""
+The model's own FP8 quantization is applied to the experts' inputs (by the caller: actq.pack_kernel) and to the gated
+products."""
 
 import nki
 import nki.isa as nisa
@@ -14,6 +13,8 @@ import nki.language as nl
 
 from deepseek_v41_neuron.gk import fp4, moe_chip
 from deepseek_v41_neuron.gk.nk import reset_trace_names, unique_name
+from deepseek_v41_neuron.pf.kernels.actq import load_records
+from deepseek_v41_neuron.pf.kernels.dispatch import BLOCKS_A_TRIP
 from deepseek_v41_neuron.pf.kernels.lnc import sync_inputs
 
 from nkilib.core.moe.moe_cte.bwmm_shard_on_I import output_initialization
@@ -21,7 +22,6 @@ from nkilib.core.moe.moe_cte.bwmm_shard_on_I import output_initialization
 P, H, EXPERTS, LANE, HALF, G = fp4.P, fp4.H, fp4.EXPERTS, fp4.LANE, fp4.HALF, fp4.GROUPS
 _DOWN_CHUNK = 512
 BLOCK = 128  # tokens
-_BLOCKS_A_TRIP = 2  # emitted together, so that the next block's loads and gate/up overlap the current one's down
 _tile = fp4.tile
 _SKIP = dict(oob_mode=nisa.oob_mode.skip)  # token -1: an empty place of a block
 
@@ -56,21 +56,6 @@ def _fq_fp8_rows(xf, R, D, block=32):
     nisa.tensor_tensor(dst=xv, data1=q8, data2=s.broadcast(2, block), op=nl.multiply)
 
 
-def _quantize(rows):
-    """bf16 [128, H] -> FP8 rows and the fp32 [128, 1] scale: the power of two above the row's largest value / 240."""
-    high, low, scale, inverse = (_tile((P, 1)) for _ in range(4))
-    nisa.tensor_reduce(dst=high, op=nl.maximum, data=rows, axis=1)
-    nisa.tensor_reduce(dst=low, op=nl.minimum, data=rows, axis=1)
-    nisa.scalar_tensor_tensor(dst=scale, data=low, op0=nl.multiply, operand0=-1.0, op1=nl.maximum, operand1=high)
-    nisa.tensor_scalar(dst=scale, data=scale, op0=nl.maximum, operand0=1e-12, op1=nl.multiply, operand1=1 / 240.0)
-    nisa.tensor_scalar(dst=scale.view(nl.int32), data=scale.view(nl.int32), op0=nl.bitwise_and, operand0=0x7F800000)
-    nisa.tensor_scalar(dst=scale, data=scale, op0=nl.multiply, operand0=2.0)
-    nisa.reciprocal(dst=inverse, data=scale)
-    out = _tile((P, H), nl.float8_e4m3)
-    nisa.tensor_scalar(dst=out, data=rows, op0=nl.multiply, operand0=inverse)
-    return out, scale
-
-
 def _start(index, hidden, affinities, gate_up, down, tokens, block_expert, block_start, B, limit, unit):
     """A block up to its gated products: (its rows' places, the products, the expanded down weights) for _finish()."""
     me = nl.program_id(0)
@@ -102,14 +87,11 @@ def _start(index, hidden, affinities, gate_up, down, tokens, block_expert, block
     # the block's rows
     places, rows, gated = [], [], []
     for t in range(n):
-        place, row = _tile((P, 1), nl.int32), _tile((P, H), nl.bfloat16)
+        place = _tile((P, 1), nl.int32)
         nisa.tensor_copy(dst=place, src=ids[0:P, t : t + 1])
-        nisa.memset(dst=row, value=0.0)
-        nisa.dma_copy(dst=row, src=hidden.ap([[H, P], [1, H]], offset=0, vector_offset=place, indirect_dim=0), **_SKIP)
         places.append(place)
-        rows.append(row)
-    for place, row in zip(places, rows):
-        quantized, scale = _quantize(row)
+        rows.append(load_records(hidden, P, H, vector_offset=place))
+    for place, (quantized, scale) in zip(places, rows):
         xq = fp4.input_major(quantized, unit)
         entry_f, entry, weight, weight_f = _tile((P, 1)), _tile((P, 1), nl.int32), _tile((P, 1), nl.bfloat16), _tile((P, 1))
         nisa.tensor_copy(dst=entry_f, src=place)
@@ -164,7 +146,7 @@ def _finish(state, out):
 @nki.jit
 def moe_fp4_rows_kernel(hidden, affinities, rows, gate_up, down, slots: int, limit: float):
     """The experts' output for 128 rows only, as the decode evaluates them (moe_chip.py: the active experts one after the
-    other, each on all the rows): hidden [T, H] bf16, affinities [T, 24] bf16, rows int32 [128, 1], the places of the rows
+    other, each on all the rows): hidden [T, H + 64] uint8, affinities [T, 24] bf16, rows int32 [128, 1], the places of the rows
     (repeated places hold equal rows). Returns [T, H] bf16, zero elsewhere.
 
     The decoder layers of a prompt's end need the last 128 positions, but come in steps of 512 rows. Block by block
@@ -174,15 +156,14 @@ def moe_fp4_rows_kernel(hidden, affinities, rows, gate_up, down, slots: int, lim
     reset_trace_names()
     sync_inputs(hidden, affinities, rows)
     me = nl.program_id(0)
-    out = nl.ndarray(hidden.shape, dtype=hidden.dtype, buffer=nl.shared_hbm, name="moe_output")
+    out = nl.ndarray((hidden.shape[0], H), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="moe_output")
     output_initialization(out)
-    place, x = _tile((P, 1), nl.int32), _tile((P, H), nl.bfloat16)
+    place = _tile((P, 1), nl.int32)
     raw, weights = _tile((P, EXPERTS), nl.bfloat16), _tile((P, EXPERTS))
     nisa.dma_copy(dst=place, src=rows)
-    nisa.dma_copy(dst=x, src=hidden.ap([[H, P], [1, H]], offset=0, vector_offset=place, indirect_dim=0))
+    quantized, scale = load_records(hidden, P, H, vector_offset=place)
     nisa.dma_copy(dst=raw, src=affinities.ap([[EXPERTS, P], [1, EXPERTS]], offset=0, vector_offset=place, indirect_dim=0))
     nisa.tensor_copy(dst=weights, src=raw)
-    quantized, scale = _quantize(x)
     y = moe_chip.expert_rows(fp4.input_major(quantized, fp4.identity()), scale, gate_up, down, moe_chip.order(weights),
                              slots, limit, quantize=lambda products: _fq_fp8_rows(products, P, HALF))
     nisa.dma_copy(dst=out.ap([[H, P], [1, LANE]], offset=me * LANE, vector_offset=place, indirect_dim=0), src=y)
@@ -192,15 +173,15 @@ def moe_fp4_rows_kernel(hidden, affinities, rows, gate_up, down, slots: int, lim
 
 @nki.jit
 def moe_fp4_kernel(trips, hidden, affinities, gate_up, down, tokens, block_expert, block_start, B: int, limit: float):
-    """hidden [T, H] bf16; gate_up, down: fp4.GATE_UP_SHAPE / DOWN_SHAPE uint8; the others: dispatch.dispatch_kernel.
+    """hidden [T, H + 64] uint8, records of actq.pack_kernel; gate_up, down: fp4.GATE_UP_SHAPE / DOWN_SHAPE uint8; the others: dispatch.dispatch_kernel.
     Returns [T, H] bf16."""
     N = block_expert.shape[0]
-    if nl.num_programs(axes=0) != 2 or B % P or N % _BLOCKS_A_TRIP:
-        raise ValueError("the FP4 expert kernel needs two programs a rank, blocks of whole 128-token tiles and an even "
-                         "number of them")
+    if nl.num_programs(axes=0) != 2 or B % P or N % BLOCKS_A_TRIP:
+        raise ValueError("the FP4 expert kernel needs two programs a rank, blocks of whole 128-token tiles and "
+                         f"a multiple of {BLOCKS_A_TRIP} of them")
     reset_trace_names()
     sync_inputs(trips, hidden, affinities, tokens, block_expert, block_start)
-    out = nl.ndarray(hidden.shape, dtype=hidden.dtype, buffer=nl.shared_hbm, name="moe_output")
+    out = nl.ndarray((hidden.shape[0], H), dtype=nl.bfloat16, buffer=nl.shared_hbm, name="moe_output")
     output_initialization(out)
     unit = fp4.identity()
     loaded, count = _tile((1, 1), nl.int32), _tile((1, 1), nl.int32)
@@ -212,9 +193,9 @@ def moe_fp4_kernel(trips, hidden, affinities, gate_up, down, tokens, block_exper
     nisa.memset(index, value=0)
     gate_up, down = gate_up.view(nl.uint32), down.view(nl.uint32)
 
-    def body(_):
+    def body(_):  # blocks emitted together: the next one's loads and gate/up overlap the current one's down
         started = None
-        for u in range(_BLOCKS_A_TRIP):  # the last one may lie beyond the blocks to run: it has no tokens
+        for u in range(BLOCKS_A_TRIP):  # the last ones may lie beyond the blocks to run: they have no tokens
             block = _tile((1, 1), nl.int32)
             nisa.tensor_scalar(dst=block, data=index, op0=nl.add, operand0=u)
             following = _start(block, hidden, affinities, gate_up, down, tokens, block_expert, block_start, B, limit, unit)
@@ -223,7 +204,7 @@ def moe_fp4_kernel(trips, hidden, affinities, gate_up, down, tokens, block_exper
             started = following
         _finish(started, out)  # after the store of the block before: the blocks may share rows
         nisa.core_barrier(out, (0, 1))
-        nisa.tensor_scalar(dst=index, data=index, op0=nl.add, operand0=_BLOCKS_A_TRIP)
+        nisa.tensor_scalar(dst=index, data=index, op0=nl.add, operand0=BLOCKS_A_TRIP)
         nisa.core_barrier(index, (0, 1))
 
     nl.fori_loop(0, times, body)

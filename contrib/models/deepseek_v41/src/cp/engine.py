@@ -25,7 +25,7 @@ from deepseek_v41_neuron.pf.kernels import Kernels
 from deepseek_v41_neuron.pf.programs import Programs
 
 CHUNKS = (4096, 8192, 16384)  # rows of an encoder call
-LAST_CHUNKS = (2048, *CHUNKS)  # of a prompt's last one
+LAST_CHUNKS = (1024, 2048, *CHUNKS)  # of a prompt's last one
 PIECE = 16384  # context positions gathered or skipped together
 CHECK_EVERY = 256  # prompts between two reads of the encoder's counters, which wait for the device
 
@@ -123,10 +123,11 @@ class PrefillEngine:
             h, mix, carry = self.encoder.run(self.stores, self._upload(st), rows, self.ctx_pages, self.pieces)
         if not last:
             return None
+        head = self.tail.window_head(self.stores, window)  # before the tail: a launch after it would come late
         st = inputs.tail(self.rank, end, self.rope, table, start=first, ctx_pages=self.ctx_pages, pieces=self.pieces)
         out = self.tail.run(self.stores, self._upload(st), rows, h, mix, self.ctx_pages, self.pieces)
         self.results[key] = {
-            "win_head": self.tail.window_head(self.stores, window),
+            "win_head": head,
             "win_tail": out["win_tail"],
             "dspark_win": out["dspark_win"],
             "carry_r2": carry,
@@ -142,7 +143,7 @@ class PrefillEngine:
     def warm_up(self) -> None:
         """Compile and load every program: prompts that reach every chunk size, with and without earlier chunks."""
         rng = np.random.default_rng(0)
-        for n in (300, 3000, 6000, 17384, 20000, 22000, 40000):
+        for n in (300, 1500, 3000, 6000, 17384, 20000, 22000, 40000):
             if n > min(self.context, (self.pages - 1) * L.GRANULE):
                 continue
             t0 = time.time()

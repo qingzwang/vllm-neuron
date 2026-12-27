@@ -63,6 +63,87 @@ def _quant_tile(xt, rows, K, block=32):
     return y
 
 
+RECORD_PAD = 64  # bytes after a row's codes: its scale, and the alignment of the next row
+
+
+def spread_quantized(x):
+    """act_quant of this program's half of the rows of x [M, K] bf16, M <= 256, in a tile whose partitions hold pieces of
+    rows, so that a few rows still fill it: (tile [rows pieces, K / pieces], rows, pieces)."""
+    from deepseek_v41_neuron.pf.kernels.hc import _spread, _spread_dma
+
+    M, K = x.shape
+    nr = M // 2
+    if M % 2 or nr > _P:
+        raise ValueError(f"{M} rows")
+    sp = _spread(nr, K)
+    size = K // sp
+    raw = _sb((nr * sp, size), nl.bfloat16)
+    _spread_dma(x, raw, nr, sp, K, size, [1], nl.program_id(0) * nr * K, True, "actq_spread")
+    return _quant_tile(raw, nr * sp, size), nr, sp
+
+
+@nki.jit
+def pack_kernel(x):
+    """act_quant(x) of x [M, K] bf16 as records [M, K + 64] uint8: a row's K E4M3 codes, then its fp32 scale, the power of
+    two above the row's largest value / 240. The values are E4M3 times a power of two a block, so the codes hold them
+    exactly, down to E4M3's subnormals. What the experts read: half the bytes to gather, and rows that several experts
+    take are quantized once."""
+    from deepseek_v41_neuron.pf.kernels.hc import _spread_dma
+
+    M, K = x.shape
+    W, me = K + RECORD_PAD, nl.program_id(0)
+    out = nl.ndarray((M, W), dtype=nl.uint8, buffer=nl.shared_hbm, name="pack_out")
+    sync_inputs(x, out)
+    y, nr, sp = spread_quantized(x)
+    n = nr * sp
+    high, low, largest = _sb((n, 1)), _sb((n, 1)), _sb((n, 1))
+    nisa.tensor_reduce(dst=high, op=nl.maximum, data=y, axis=1)
+    nisa.tensor_reduce(dst=low, op=nl.minimum, data=y, axis=1)
+    nisa.scalar_tensor_tensor(dst=largest, data=low, op0=nl.multiply, operand0=-1.0, op1=nl.maximum, operand1=high)
+    # over the pieces of a row: they lie on several partitions, so on one partition for a moment
+    line, pieces, scale = nl.ndarray((1, n), dtype=F32, buffer=nl.psum), _sb((1, nr, sp)), _sb((1, nr, 1))
+    nisa.nc_transpose(dst=line, data=largest)
+    nisa.tensor_copy(dst=pieces.reshape((1, n)), src=line)
+    nisa.tensor_reduce(dst=scale, op=nl.maximum, data=pieces, axis=2, keepdims=True)
+    nisa.tensor_scalar(dst=scale, data=scale, op0=nl.maximum, operand0=1e-12, op1=nl.multiply, operand1=1 / 240.0)
+    nisa.tensor_scalar(dst=scale.view(I32), data=scale.view(I32), op0=nl.bitwise_and, operand0=0x7F800000)
+    nisa.tensor_scalar(dst=scale, data=scale, op0=nl.multiply, operand0=2.0)
+    inverse, back, factor = _sb((1, nr, 1)), nl.ndarray((n, 1), dtype=F32, buffer=nl.psum), _sb((n, 1))
+    nisa.reciprocal(dst=inverse, data=scale)
+    nisa.tensor_copy(dst=pieces, src=inverse.broadcast(2, sp))
+    nisa.nc_transpose(dst=back, data=pieces.reshape((1, n)))
+    nisa.tensor_copy(dst=factor, src=back)
+    codes = _sb((n, K // sp), nl.float8_e4m3)
+    nisa.tensor_scalar(dst=codes, data=y, op0=nl.multiply, operand0=factor)
+    _spread_dma(out, codes.view(nl.uint8), nr, sp, W, K // sp, [1], me * nr * W, False, "pack_codes")
+    nisa.dma_copy(dst=out.view(F32).ap(pattern=[[1, 1], [W // 4, nr]], offset=(me * nr * W + K) // 4), src=scale.reshape((1, nr)))
+    nisa.core_barrier(out, (0, 1))
+    return out
+
+
+def load_records(x, nr, K, first=0, **at):
+    """(codes [nr, K] E4M3, scale [nr, 1] fp32) of ``nr`` records from row ``first`` on; at: ap()'s dynamic offset of the
+    rows. A row that the offset skips is zero."""
+    W = K + RECORD_PAD
+    codes, scale = _sb((nr, K), nl.uint8), _sb((nr, 1))
+    skip = dict(oob_mode=nisa.oob_mode.skip) if "vector_offset" in at else {}
+    if skip:
+        nisa.memset(dst=codes, value=0)
+        nisa.memset(dst=scale, value=0.0)
+    nisa.dma_copy(dst=codes, src=x.ap(pattern=[[W, nr], [1, K]], offset=first * W, indirect_dim=0, **at), **skip)
+    nisa.dma_copy(dst=scale, src=x.view(F32).ap(pattern=[[W // 4, nr], [1, 1]], offset=(first * W + K) // 4, indirect_dim=0,
+                                                **at), **skip)
+    return codes.view(nl.float8_e4m3), scale
+
+
+def load_record_rows(x, nr, K, first=0, **at):
+    """The records' values, bf16 [nr, K]."""
+    codes, scale = load_records(x, nr, K, first, **at)
+    rows = _sb((nr, K), nl.bfloat16)
+    nisa.tensor_scalar(dst=rows, data=codes, op0=nl.multiply, operand0=scale)
+    return rows
+
+
 @nki.jit
 def act_quant_kernel(x):
     """x [M, K] bf16 (M % 256 == 0, K % 32 == 0) -> act_quant(x) [M, K] bf16; LNC2: program p takes rows

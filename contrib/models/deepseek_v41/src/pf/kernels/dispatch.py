@@ -10,6 +10,7 @@ from deepseek_v41_neuron.pf.kernels.lnc import sync_inputs
 P = 128
 CORES = 8  # GpSimd cores: nonzero_with_count works on the first of the 16 partitions of each
 STRIDE = P // CORES
+BLOCKS_A_TRIP = 4  # power of two: blocks that the experts' loop runs together
 
 
 def _tile(shape, dtype=nl.float32):
@@ -28,7 +29,7 @@ def dispatch_kernel(weights, choice, first, experts: int, B: int):
 
     Returns affinities bf16 [T * experts, 1]; tokens int32 [experts * T + B]: every expert's tokens in order, then -1, and
     B entries of -1; block_expert, block_start int32 [N, 1]: the expert of block b and the row of tokens.reshape(-1, B)
-    that holds its tokens (block ``total``: the empty last row); trips int32 [1, 1]: pairs of blocks to run."""
+    that holds its tokens (block ``total``: the empty last row); trips int32 [1, 1]: groups of blocks to run."""
     T, K = weights.shape
     me = nl.program_id(0)
     N = blocks_of(T, K, experts, B)
@@ -121,8 +122,8 @@ def dispatch_kernel(weights, choice, first, experts: int, B: int):
     if me == 0:
         whole = _tile((1, 1), nl.int32)
         nisa.tensor_copy(dst=whole, src=n[0:1, experts - 1 : experts])
-        nisa.tensor_scalar(dst=whole, data=whole, op0=nl.add, operand0=1)
-        nisa.tensor_scalar(dst=whole, data=whole, op0=nl.right_shift, operand0=1)
+        nisa.tensor_scalar(dst=whole, data=whole, op0=nl.add, operand0=BLOCKS_A_TRIP - 1)
+        nisa.tensor_scalar(dst=whole, data=whole, op0=nl.right_shift, operand0=BLOCKS_A_TRIP.bit_length() - 1)
         nisa.dma_copy(dst=trips, src=whole, **hw)
     for t in (affinities, tokens, block_expert, block_start, trips):
         nisa.core_barrier(t, (0, 1))

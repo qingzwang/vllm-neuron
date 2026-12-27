@@ -27,6 +27,7 @@ MODEL=/path/to/DeepSeek-V4.1-Flash   # the whole repository, with its inference/
 export NEURON_LOGICAL_NC_CONFIG=2
 export VLLM_ENGINE_READY_TIMEOUT_S=3600   # the first start compiles for longer than vLLM waits by default
 export VLLM_USE_FASTOKENS=1               # a faster tokenizer with the same tokens; matters for long conversations
+export VLLM_HTTP_TIMEOUT_KEEP_ALIVE=3600  # the default, 5 s, resets clients that send on a connection just being closed
 
 vllm serve $MODEL --served-model-name deepseek-ai/DeepSeek-V4.1-Flash \
   --worker-cls deepseek_v41_neuron.worker.DeepseekV41Worker \
@@ -61,6 +62,8 @@ down. Penalties, logprobs, structured output and LoRA are not supported.
 - **Prefill** (`cp/`, `pf/`): one prompt chunk at a time on all 64 ranks, tensor parallel in a chip and context parallel over
   the chips. The KV goes to a pool of 512-token pages that prompts with the same prefix share. After its last chunk a prompt
   moves to a decode slot (`handoff.py`).
+- **Key search** (`cp/kernels/tail_index_cp.py`): every query looks for its best 512 of all context keys. The heads share the
+  keys, so the heads of a rank's few queries are packed side by side into the 128 columns of one matmul.
 - **Mixed batching** (`scheduler.py`): a step decodes all running requests and then advances one prompt by one chunk.
 - **Precision:** weights as in the checkpoint, FP4 experts and FP8 for the rest. The experts' inputs are FP8, their gated
   products and the attention BF16, the compressed KV FP8.
@@ -79,7 +82,7 @@ Measured on one trn2.48xlarge with the command above.
 
 | GSM8K (1,319) | MMLU-Pro (1,000 questions) |
 |---|---|
-| 96.74 | 85.0 |
+| 97.04 | 84.6 |
 
 **AgentX** (multi-turn agent traces with contexts up to 1M tokens, one hour a point, a fresh server each, host KV on). These
 points add `"synthetic_acceptance_length": 3.51` to `--additional-config`, so speeds depend on that assumption and not on the
@@ -87,15 +90,14 @@ drafter's real acceptance.
 
 | Concurrency | User speed P90 / P50, tok/s | Output, tok/s | Input + output a chip, tok/s | TTFT mean / P50 / P90, s | Requests ok / failed |
 |---|---|---|---|---|---|
-| 4 | 93.50 / 111.76 | 155.6 | 1,335 | 0.50 / 0.39 / 0.78 | 455 / 0 |
-| 8 | 77.52 / 101.31 | 303.2 | 2,372 | 0.51 / 0.38 / 0.78 | 1,035 / 0 |
-| 16 | 57.38 / 82.05 | 533.2 | 4,525 | 0.64 / 0.41 / 1.00 | 2,059 / 0 |
-| 24 | 51.76 / 71.99 | 778.6 | 6,929 | 1.59 / 0.62 / 4.38 | 2,859 / 1 |
-| 32 | 49.82 / 66.05 | 876.0 | 8,212 | 5.15 / 2.02 / 15.49 | 3,248 / 0 |
+| 4 | 97.59 / 111.98 | 155.2 | 1,329 | 0.41 / 0.31 / 0.66 | 456 / 0 |
+| 8 | 82.89 / 102.90 | 307.0 | 2,396 | 0.41 / 0.31 / 0.64 | 1,039 / 0 |
+| 16 | 63.79 / 86.22 | 546.1 | 4,651 | 0.51 / 0.34 / 0.80 | 2,098 / 0 |
+| 24 | 58.72 / 78.13 | 807.2 | 7,207 | 1.28 / 0.48 / 3.65 | 2,939 / 0 |
+| 32 | 55.52 / 72.14 | 929.8 | 8,920 | 3.82 / 0.86 / 12.48 | 3,421 / 0 |
 
 P90 user speed is the speed that 90 % of the requests reach or exceed. Input tokens include those served from the prefix
-cache. At 32 more requests arrive than the 16 decode slots take, so some wait and the TTFT rises. The failure at 24 was a
-connection reset while the client was sending the request.
+cache. At 32 more requests arrive than the 16 decode slots take, so some wait and the TTFT rises.
 
 ## Tests
 

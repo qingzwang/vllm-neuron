@@ -42,8 +42,9 @@ class Tail:
                 h, mix, _, win, hidden = run(f"tail_last_{pages}", lambda *a: self._layers(*a, "c", pages, pieces, True),
                                              Ws, h, mix, st, records, keys, mask)
             windows += win
-        logits, draft = run("tail_head", self._finish, self.draft_weights, self.head, self.norm, h, mix, hidden, st)
-        return {"logits": logits, "win_tail": torch.stack(windows), "dspark_win": draft}
+        logits, draft, windows = run("tail_head", self._finish, self.draft_weights, self.head, self.norm, h, mix, hidden, st,
+                                     windows)
+        return {"logits": logits, "win_tail": windows, "dspark_win": draft}
 
     def window_head(self, stores, st):
         """The last 136 window rows of layers 0-19 [20, 136, 512], from the stores of all ranks."""
@@ -59,8 +60,8 @@ class Tail:
     # ---- traced code
     def _gather(self, cmp1, idx1, st, records, keys, tiles, pieces):
         k, live = self.k, st["live_pieces"]
-        records = k.gather_rows(cmp1.index_select(0, st["context_read"]), live, pieces, records, "tail_rows")
-        tiles = k.gather_tiles(idx1.index_select(0, st["pages"]), live, pieces, tiles, "tail_tiles")
+        records = k.gather_rows(k.take_pages(cmp1, st["pages"], L.WIN_SUB), live, pieces, records, "tail_rows")
+        tiles = k.gather_tiles(k.take_pages(idx1, st["pages"]), live, pieces, tiles, "tail_tiles")
         k.read_keys(tiles, st["context_end"], keys, L.BLOCK)
         return records[:1]
 
@@ -100,8 +101,8 @@ class Tail:
         out = (h, mix, mask, windows)
         return (*out, torch.cat(hidden, -1)) if capture else out
 
-    def _finish(self, Wd, head, norm, h, mix, hidden, st):
-        """Logits of the last position, by vocabulary part, and the draft layers' window KV."""
+    def _finish(self, Wd, head, norm, h, mix, hidden, st, target_windows):
+        """Logits of the last position, by vocabulary part, the draft layers' window KV and the target's, stacked."""
         comm, k, R = self.comm, self.k, h.shape[0]
         x = comm.world_gather(ops.hc_pre(h, mix).index_select(0, st["last_row"])).index_select(0, st["last_owner"])
         logits = comm.world_gather(ops.rms_norm(x, norm).float() @ head.t())
@@ -113,4 +114,4 @@ class Tail:
             kv = ops.rms_norm((k.act_quant(x) @ Wd[f"wkv{j}"]).to(torch.bfloat16), Wd[f"kv_norm{j}"])
             kv = act_quant_fq(ops.rope(kv, st["cos_base"], st["sin_base"]))
             windows.append(k.gather_kv(kv).index_select(0, st["last_rows"]))
-        return logits, torch.stack(windows)
+        return logits, torch.stack(windows), torch.stack(target_windows)

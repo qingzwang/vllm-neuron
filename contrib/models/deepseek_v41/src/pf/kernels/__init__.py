@@ -15,6 +15,7 @@ from deepseek_v41_neuron.cp.kernels import (
     sparse_attn_fp8,
     tail_gather,
     tail_index_cp,
+    take,
 )
 from deepseek_v41_neuron.gk.fp4 import EXPERTS
 from deepseek_v41_neuron.pf.kernels import (
@@ -25,7 +26,6 @@ from deepseek_v41_neuron.pf.kernels import (
     dispatch,
     hc,
     index_front,
-    indexer,
     kv_src,
     linear,
     moe_fp4,
@@ -36,6 +36,7 @@ from deepseek_v41_neuron.pf.ops import EPS, HC_EPS
 
 CORES = 2  # physical cores of a rank
 SELECTED = 512  # context rows a query attends to
+CANDIDATES = 1024  # of the encoder's search, which ranks them again in fp32
 KEY_SCALE = 2.0**-5  # of the FP8 index keys
 _EXPERT_SLOTS = 14  # active experts of a chip that the tail's kernel takes at once
 _SINKHORN = 20
@@ -62,13 +63,15 @@ class Kernels:
         self._attention = two(sparse_attn_fp8.sparse_attn_prefill_rec_epi)
         self._linear, self._linear_bf16 = two(linear.linear_fp8_kernel), two(linear.linear_kernel)
         self._shared_mlp, self._act_quant = two(linear.shared_mlp_fp8_kernel), two(actq.act_quant_kernel)
+        self._pack = two(actq.pack_kernel)
         self._route, self._dispatch = two(route.route_kernel), two(dispatch.dispatch_kernel)
         self._experts, self._experts_of_rows = two(moe_fp4.moe_fp4_kernel), two(moe_fp4.moe_fp4_rows_kernel)
-        self._index_front, self._top_keys = two(index_front.index_front_kernel), two(indexer.indexer_prefill_topk)
+        self._index_front, self._key_scan = two(index_front.index_front_kernel), two(tail_index_cp.key_scan_kernel)
         self._key_scores, self._rms_norm = two(a1_fix.rerank_score_kernel), two(a1_fix.rmsnorm_rows_kernel)
         self._engram_gate = two(a1_fix.engram_gate_kernel)
         self.engram_rows, self.engram_decode = two(engram_pf.engram_rows_kernel), two(engram_pf.engram_decode_kernel)
         self._compress, self._records = two(kv_src.kv_src_kernel), two(kv_src_rec.rec_enc_y_kernel)
+        self._take = two(take.take_rows_kernel)
         self._gather_kv = two(coll_kernels.cp_tp_gather_kernel)
         self._gather_rows = two(ctx_into.ctx_gather_into_kernel)
         self._gather_tiles = two(ctx_into.key_gather_into_kernel)
@@ -132,12 +135,17 @@ class Kernels:
         """(weights fp32 [R, 6], experts [R, 6])."""
         return self._route(_c(x), w, _row(bias), float(scale))
 
-    def shared_mlp(self, x, W, limit):
-        return self._shared_mlp(_c(x), W["sh_w1_q"], W["sh_w1_s"], W["sh_w3_q"], W["sh_w3_s"], W["sh_w2_q"], W["sh_w2_s"],
+    def pack(self, x):
+        """act_quant(x) as the FP8 records that the experts read, uint8 [R, 5120 + 64]."""
+        return self._pack(_c(x))
+
+    def shared_mlp(self, records, first, rows, W, limit):
+        """The shared expert on ``rows`` of the records, from row ``first``."""
+        return self._shared_mlp(_c(records), first.to(torch.int32).reshape(1, 1), rows, W["sh_w1_q"], W["sh_w1_s"], W["sh_w3_q"], W["sh_w3_s"], W["sh_w2_q"], W["sh_w2_s"],
                                 float(limit))
 
     def experts(self, x, weights, choice, first, gate_up, down, limit=10.0):
-        """The chip's experts over all rows, a rank's quarter of the intermediates."""
+        """The chip's experts over the records x of all rows, a rank's quarter of the intermediates."""
         affinity, tokens, expert, start, trips = self._dispatch(_c(weights), _c(choice.to(torch.int32)),
                                                                 first.to(torch.int32).reshape(1, 1), EXPERTS, moe_fp4.BLOCK)
         return self._experts(trips, _c(x), affinity, gate_up, down, tokens, expert, start, moe_fp4.BLOCK, limit)
@@ -146,6 +154,16 @@ class Kernels:
         """As ``experts`` for 128 of the rows; the others are zero."""
         return self._experts_of_rows(_c(x), _c(affinity.to(torch.bfloat16)), rows.to(torch.int32).reshape(-1, 1), gate_up,
                                      down, _EXPERT_SLOTS, limit)
+
+    # ---- stores
+    def take(self, store, rows):
+        """Rows of a store [N, W], zeros for -1."""
+        return self._take(_c(store), rows.to(torch.int32).reshape(-1, 1))
+
+    def take_pages(self, store, pages, sub: int = 1):
+        """The rows of ``pages`` of a store that keeps ``sub`` rows a page, read by whole pages."""
+        width = store.shape[1]
+        return self.take(store.reshape(-1, sub * width), pages).reshape(-1, width)
 
     # ---- compressed context
     def compress(self, x, W, cos, sin):
@@ -181,16 +199,14 @@ class Kernels:
 
     def top_keys(self, q, keys, w, bound, count):
         """The 512 best keys of each query among keys [0, bound], as sorted positions [R, 512], -1 beyond them."""
-        R, pad = q.shape[0], -q.shape[0] % 128
-        w = w * KEY_SCALE
-
-        def padded(x):
-            return _c(torch.cat([x, x.new_zeros(pad, *x.shape[1:])]) if pad else x)
-
-        valid = padded(torch.ones(R, dtype=torch.int32, device=q.device))
-        found = self._top_keys(padded(q), _c(keys), padded(w.float() * 128**0.5), padded(bound), valid, count,
-                               torch.zeros_like(valid))
-        return self._exact(found[:R] if pad else found, q, keys, w, bound)
+        segment, best = tail_index_cp.geometry(keys.shape[0])[0], []
+        trips, columns = tail_index_cp.live(count, keys.shape[0], CANDIDATES)
+        for i in range(0, q.shape[0], 128):
+            R = min(128, q.shape[0] - i)
+            queries = self._search_queries(q[i : i + R], w[i : i + R], bound[i : i + R])
+            kv, ki = self._key_scan(queries[0], _c(keys), *queries[1:], trips, -(-R // 8), CANDIDATES, tag="enc_scan")
+            best.append(self._merge_keys(kv, ki, columns, segment, -(-R // 8), CANDIDATES, tag="enc_keys")[:R])
+        return self._exact(torch.cat(best), q, keys, w * KEY_SCALE, bound)
 
     def _exact(self, found, q, keys, w, bound):
         """The kernel ranks bf16 sums, and returns more candidates than needed: rank those by fp32 sums, ties to the
@@ -200,9 +216,8 @@ class Kernels:
         rows = keys.index_select(0, position.clamp(min=0).reshape(-1).to(torch.int64)).reshape(*position.shape, -1)
         score = self._key_scores(_c(q), _c(rows.to(torch.bfloat16)), _c(w.float()))
         score = torch.where(legal, score, torch.full_like(score, float("-inf")))
-        value, index = score.topk(SELECTED, dim=-1)
-        none = 1 << 30
-        best = torch.where(value > float("-inf"), position.gather(1, index), torch.full_like(index, none, dtype=torch.int32))
+        index, none = score.topk(SELECTED, dim=-1).indices, 1 << 30
+        best = torch.where(legal.gather(1, index), position.gather(1, index), torch.full_like(index, none, dtype=torch.int32))
         best = torch.sort(best.to(torch.float32), dim=-1).values.to(torch.int32)
         return torch.where(best >= none, torch.full_like(best, -1), best)
 
@@ -213,24 +228,24 @@ class Kernels:
         segment, _, blocks, _, block_segment, block_segments = tail_index_cp.geometry(n)
         trips, columns = tail_index_cp.live(end, n)
         rows = -(-R // 8)
-        q, w, bound = self._tail_queries(q, w, bound)
+        q, w, bound = self._search_queries(q, w, bound)
         kv, ki, bv, bi = self._tail_scan(q, _c(keys), w, bound, trips, rows, tag=tag)
-        found = self._merge_keys(kv, ki, columns, segment, rows, tag=f"{tag}_keys")[:R]
+        found = self._merge_keys(kv, ki, columns, segment, rows, SELECTED, tag=f"{tag}_keys")[:R]
         width = torch.full((1, 1), bv.shape[1], dtype=torch.int32, device=q.device)
         best = self._merge_blocks(bv, bi, width, block_segment, block_segments, blocks, rows, tag=f"{tag}_blocks")
         best = torch.cat([best[:R], best.new_full((128 - R, best.shape[1]), -1)]) if R < 128 else best
-        return found, self._block_mask(_c(best), n // tail_index_cp.BS)
+        return found, self._block_mask(_c(best), n // tail_index_cp.BS, R)
 
     def tail_search_masked(self, q, keys, w, bound, mask, end, tag):
         """The 512 best keys of each query inside its blocks."""
         n, R, rows = keys.shape[0], q.shape[0], -(-q.shape[0] // 8)
         trips, columns = tail_index_cp.live(end, n)
-        q, w, bound = self._tail_queries(q, w, bound)
+        q, w, bound = self._search_queries(q, w, bound)
         kv, ki = self._tail_scan_masked(q, _c(keys), w, bound, trips, mask, rows, tag=tag)
-        return self._merge_keys(kv, ki, columns, tail_index_cp.geometry(n)[0], rows, tag=f"{tag}_keys")[:R]
+        return self._merge_keys(kv, ki, columns, tail_index_cp.geometry(n)[0], rows, SELECTED, tag=f"{tag}_keys")[:R]
 
     @staticmethod
-    def _tail_queries(q, w, bound):
+    def _search_queries(q, w, bound):
         pad = 128 - q.shape[0]
         w = w.float() * 128**0.5 * KEY_SCALE
         bound = torch.cat([bound.float(), torch.full((pad,), -1.0, device=q.device)])

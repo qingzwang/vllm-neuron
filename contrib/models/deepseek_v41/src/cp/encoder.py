@@ -66,10 +66,9 @@ class Encoder:
         tokens, at = st["tokens"].to(torch.int64), st["token_at"]
         windows = torch.stack([tokens.index_select(0, at - s) for s in range(4)], 1).to(torch.int32)
         token = torch.where(st["token_real"] > 0, tokens.index_select(0, at), torch.zeros_like(at))
-        # each rank looks up the rows of its part of the vocabulary, the others contribute zeros
+        # each rank looks up the rows of its part of the vocabulary and has zeros for the others
         mine = (token >= first_token) & (token < first_token + embedding.shape[0])
-        rows = embedding.index_select(0, torch.where(mine, token - first_token, torch.zeros_like(token)))
-        x = comm.world_scatter(torch.where(mine[:, None], rows, torch.zeros_like(rows)))
+        x = comm.world_scatter(k.take(embedding, torch.where(mine, token - first_token, torch.full_like(token, -1))))
         codes = comm.world_scatter(k.engram_rows(windows.contiguous(), *engram))
         R = codes.shape[0]
         engram = k.engram_decode(codes.reshape(R * 48, 264).contiguous()).reshape(R, 2, 6144)
@@ -97,8 +96,8 @@ class Encoder:
         self._write_records(compressed, index_keys, cmp2, idx2, st["groups_slots"], st["groups_take"], st["group_tiles"],
                             L.GROUPS, inexact)
         live = st["live_pieces"]
-        records = k.gather_rows(cmp2.index_select(0, st["groups_read"]), live, pieces, records, f"{tag}c")
-        tiles = k.gather_tiles(idx2.index_select(0, st["pages"]), live, pieces, tiles, f"{tag}t")
+        records = k.gather_rows(k.take_pages(cmp2, st["pages"], L.CMP2_SUB), live, pieces, records, f"{tag}c")
+        tiles = k.gather_tiles(k.take_pages(idx2, st["pages"]), live, pieces, tiles, f"{tag}t")
         keys = k.read_keys(tiles, st["groups_valid"], keys, L.GROUPS)
 
         def select(x, qr):
@@ -122,7 +121,7 @@ class Encoder:
         x, mix, post, comb = front(k, W, "attn", h, mix)
         qr, kv = k.attn_front(x, W, cos, sin)
         store.index_put_((st["window_slots"],), comm.tp_gather(kv).index_select(0, st["window_take"]))
-        window = k.gather_window(store.index_select(0, st["window_read"]), st["one_piece"], f"{tag}w")
+        window = k.gather_window(k.take_pages(store, st["window_pages"], L.WIN_SUB), st["one_piece"], f"{tag}w")
         q = queries(k, comm, W, qr, st["tp_rows"])
         if callable(context):
             context = context(x, qr)

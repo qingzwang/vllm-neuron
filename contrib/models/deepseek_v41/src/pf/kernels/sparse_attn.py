@@ -62,10 +62,11 @@ def _sbt(shape, dtype=_F32):
 
 
 def _rope_rows(o_bf, cos_sb, sin_sb, rows, inverse):
-    """In place on SBUF bf16 o_bf [rows, 512]: RoPE of the last 64 channels (interleaved pairs; fp32 math, bf16
+    """In place on SBUF bf16 o_bf [rows, D]: RoPE of the last 64 channels (interleaved pairs; fp32 math, bf16
     out, as model.apply_rotary_emb). cos_sb / sin_sb fp32 [rows, 32]."""
     h = 32
-    tail = o_bf[0:rows, _D - 64:_D].reshape((rows, h, 2))
+    D = o_bf.shape[1]
+    tail = o_bf[0:rows, D - 64:D].reshape((rows, h, 2))
     a = _sbt((rows, h))
     b = _sbt((rows, h))
     nisa.tensor_copy(dst=a, src=tail[0:rows, 0:h, 0])

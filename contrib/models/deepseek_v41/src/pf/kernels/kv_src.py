@@ -14,7 +14,6 @@ import nki
 import nki.isa as nisa
 import nki.language as nl
 
-from deepseek_v41_neuron.pf.kernels.attn_front import _rmsnorm_rows
 from deepseek_v41_neuron.pf.kernels.fq import _pow2, fp4_tile, rne
 from deepseek_v41_neuron.pf.kernels.linear import _gemm
 from deepseek_v41_neuron.pf.kernels.lnc import sync_inputs
@@ -100,6 +99,21 @@ def fp4_e4m3_tile(xt, rows, K, block=16):
     y = _sb((rows, K), BF16)
     nisa.tensor_tensor(dst=y.reshape((rows, nb, block)), data1=q, data2=s.broadcast(2, block), op=nl.multiply)
     return y
+
+
+def _rmsnorm_rows(t_bf, w_sb, nr, N, eps):
+    """In place on bf16 t_bf [nr, N]: bf16(w * (t * rsqrt(mean(t^2) + eps))) in fp32."""
+    tf = _sb((_P, N))
+    nisa.tensor_copy(dst=tf[0:nr], src=t_bf[0:nr])
+    sq = _sb((_P, N))
+    nisa.tensor_tensor(dst=sq[0:nr], data1=tf[0:nr], data2=tf[0:nr], op=nl.multiply)
+    v = _sb((_P, 1))
+    nisa.tensor_reduce(dst=v[0:nr], op=nl.add, data=sq[0:nr], axis=1, keepdims=True)
+    nisa.tensor_scalar(dst=v[0:nr], data=v[0:nr], op0=nl.multiply, operand0=1.0 / N, op1=nl.add, operand1=eps)
+    nisa.activation(dst=v[0:nr], op=nl.rsqrt, data=v[0:nr])
+    nisa.tensor_scalar(dst=tf[0:nr], data=tf[0:nr], op0=nl.multiply, operand0=v[0:nr])
+    nisa.tensor_tensor(dst=tf[0:nr], data1=tf[0:nr], data2=w_sb[0:nr], op=nl.multiply)
+    nisa.tensor_copy(dst=t_bf[0:nr], src=tf[0:nr])
 
 
 @nki.jit
